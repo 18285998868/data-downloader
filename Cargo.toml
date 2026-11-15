@@ -1,0 +1,93 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+# Internal workspace: no crate is published to crates.io. `publish = false`
+# also makes an accidental `cargo publish` fail before it can upload anything.
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "fs",
+    "io-util",
+    "signal",
+    "sync",
+    "time",
+] }
+# `socks` and `system-proxy` are enabled workspace-wide so both downloaders
+# honour `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`. reqwest features are additive
+# within one build, so enabling them here is the only place that matters.
+reqwest = { version = "0.13", default-features = false, features = [
+    "rustls",
+    "socks",
+    "system-proxy",
+] }
+futures = { version = "0.3", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1.1"
+walkdir = "2"
+chrono = { version = "0.4", features = ["serde"] }
+tracing = { version = "0.1", features = ["log"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+thiserror = "2"
+anyhow = "1"
+# Retry scheduling: backon supplies the exponential schedule and Tokio sleep
+# integration; `dd-common::retry` adds the absolute deadline and `Retry-After`
+# handling.
+backon = { version = "1.6", default-features = false, features = ["std", "tokio-sleep"] }
+# Hashes the relative paths of the local file set. The paths come from our own
+# URL construction, never from an untrusted party, so a non-cryptographic
+# hasher is appropriate. Fixed seeds keep the hash reproducible.
+ahash = { version = "0.8", default-features = false, features = ["std"] }
+# Parallel verification in the independent `binance-data-verify` binary.
+rayon = "1.12"
+# Parses the S3 bucket listing that tells us the first archive file of a
+# symbol/timeframe.
+roxmltree = "0.21"
+# Reads the central directory of a downloaded archive, for `--verify`.
+zip = { version = "9", default-features = false }
+# Reads the process' `RLIMIT_NOFILE`, so the concurrency can be capped by what
+# the process may actually open.
+rlimit = "0.11"
+tempfile = "3"
+wiremock = "0.6"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+# The whole `pedantic` group is enabled; individual lints below then tune it.
+pedantic = { level = "warn", priority = -1 }
+# `too_many_lines` fires on the pipeline and the scanner, which are long
+# because each step is sequential and commented, not because they sprawl.
+too_many_lines = "allow"
+module_name_repetitions = "allow"
+# `#[must_use]` is applied where it matters; the blanket is noise on accessors.
+must_use_candidate = "allow"
+# Production code must not panic. Tests opt out in their module/attributes;
+# `clippy.toml` also allows these inside test functions.
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3
+incremental = false
+strip = "symbols"

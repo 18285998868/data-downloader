@@ -1,0 +1,38 @@
+[package]
+name = "data-downloader-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Command-line entry points for the Binance and Dukascopy data downloaders."
+
+[[bin]]
+name = "binance-data-downloader"
+path = "src/bin/binance.rs"
+
+[[bin]]
+name = "binance-data-verify"
+path = "src/bin/binance_verify.rs"
+
+[[bin]]
+name = "dukascopy-data-downloader"
+path = "src/bin/dukascopy.rs"
+
+[dependencies]
+binance-core = { path = "../binance-core", version = "0.1.0" }
+dukascopy-core = { path = "../dukascopy-core", version = "0.1.0" }
+anyhow.workspace = true
+clap.workspace = true
+rayon.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
+walkdir.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+zip.workspace = true
+
+[lints]
+workspace = true
