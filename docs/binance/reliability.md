@@ -38,8 +38,8 @@ not_found_pct_threshold = 50.0
 2. SIGINT 与 SIGTERM 都接入同一个 token；取消不算失败，退出码 `0`；已落盘文件有效。
 3. 每个在途下载占 2 个 fd（socket + 临时文件），实际并发为
    `min(config.concurrency, (RLIMIT_NOFILE - 64) / 2, 1024)`，收紧时打 WARN。
-4. 同一 `output_dir` 同时只允许一个进程；第二个进程立即失败并报出持有者 PID。
-5. 锁文件 `.cache/binance.lock` 由 OS advisory lock（flock / `LockFileEx`）管理，进程退出或
+4. 同一 `output_dir` 的 `binance/` 源目录同时只允许一个进程；第二个进程立即失败并报出持有者 PID。
+5. 锁文件 `{output_dir}/binance/.cache/binance.lock` 由 OS advisory lock（flock / `LockFileEx`）管理，进程退出或
    被 `kill -9` 时由内核自动释放，不会残留成死锁。
 
 ## 模块五：重试与落盘

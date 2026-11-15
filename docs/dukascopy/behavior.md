@@ -41,7 +41,7 @@ GET → 校验状态码 → 建父目录
 
 ## 模块四：缓存
 
-- 启动时扫描 `output_dir`，收集 `.bi5` 相对路径。
+- 启动时扫描 `{output_dir}/dukascopy`，收集 `.bi5` 相对路径。
 - 删除残留 `*.bi5.tmp` 与 `*.bi5.{pid}.tmp`。
 - 删除零字节 `.bi5`，让下次运行重新下载。
 - 缓存键包含 symbol、price_type 与桶路径，统一使用 `/` 分隔。
@@ -70,7 +70,7 @@ find /data/dukascopy -name '*.tmp' -o -size 0 -name '*.bi5'
 |---|---|
 | `Http` / `Io` / `FileIo` | 传输、文件系统错误 |
 | `Config` | 配置读取、解析、校验失败 |
-| `RunLocked` | 同一 `output_dir` 已有活进程持锁（消息含持有者 PID） |
+| `RunLocked` | 同一 `{output_dir}/dukascopy` 已有活进程持锁（消息含持有者 PID） |
 | `DownloadFailed` | 单文件重试预算耗尽，或响应不是合法 `.bi5` |
 | `NotFound` | HTTP 404 |
 | `BatchFailed` | 单 pair 内文件失败 |

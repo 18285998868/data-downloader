@@ -44,21 +44,21 @@ const MAX_BATCH_ERRORS: usize = 20;
 /// remaining pairs are still being scheduled.
 const MAX_CONCURRENT_PAIRS: usize = 32;
 
-/// Scan the output tree for complete `.bi5` payloads.
+/// Scan the source tree for complete `.bi5` payloads.
 ///
-/// Returns `output_dir`-relative paths (e.g.
-/// `dukascopy/EURUSD/2025/BID_candles_day_1.bi5`) with `/` as the separator on
-/// every platform, matching [`build_urls`] and [`build_download_tasks`].
-/// Scratch files are removed during the walk, and so is a zero-length `.bi5`:
-/// neither can be a valid LZMA container, and treating one as cached would
-/// freeze the hole forever.
+/// Returns source-root-relative paths (e.g.
+/// `EURUSD/2025/BID_candles_day_1.bi5`) with `/` as the separator on every
+/// platform, matching [`build_urls`] and [`build_download_tasks`]. Scratch
+/// files are removed during the walk, and so is a zero-length `.bi5`: neither
+/// can be a valid LZMA container, and treating one as cached would freeze the
+/// hole forever.
 ///
 /// # Errors
 ///
 /// Returns [`AppError::Join`] if the blocking walk task panics.
-pub async fn scan_local_files(data_dir: &Path) -> Result<HashSet<String>, AppError> {
+pub async fn scan_local_files(source_root: &Path) -> Result<HashSet<String>, AppError> {
     scan_local_paths(
-        data_dir,
+        source_root,
         ScanPolicy {
             suffix: ".bi5",
             scratch: ScratchPolicy::All,
@@ -70,10 +70,10 @@ pub async fn scan_local_files(data_dir: &Path) -> Result<HashSet<String>, AppErr
 }
 
 /// Map the shared lock failure onto this crate's error type.
-fn lock_error(error: LockError, output_dir: &Path) -> AppError {
+fn lock_error(error: LockError, source_root: &Path) -> AppError {
     match error {
         LockError::Held { path, owner, .. } => AppError::RunLocked {
-            output_dir: output_dir.to_path_buf(),
+            root: source_root.to_path_buf(),
             lock_path: path,
             owner,
         },
@@ -166,12 +166,12 @@ async fn run_with_today(
         .await
         .map_err(AppError::from)??;
 
-    // Take the exclusive lock on the output directory. Two instances sharing
-    // one `output_dir` would delete each other's scratch files.
-    let output_dir = cfg.output_dir().to_path_buf();
-    let lock = RunLock::acquire(&output_dir, "dukascopy")
+    // Take the exclusive lock on the source directory. Two instances sharing
+    // one source root would delete each other's scratch files.
+    let source_root = cfg.source_root();
+    let lock = RunLock::acquire(&source_root, "dukascopy")
         .await
-        .map_err(|error| lock_error(error, &output_dir))?;
+        .map_err(|error| lock_error(error, &source_root))?;
 
     // The lock guard is owned by the *pipeline future*, so dropping that
     // future — which is exactly what an interruption does — releases the
@@ -232,7 +232,7 @@ async fn run_pipeline(
 
     // The scan is one pass over the output tree; the public wrapper documents
     // the policy.
-    let local = scan_local_files(cfg.output_dir()).await?;
+    let local = scan_local_files(&cfg.source_root()).await?;
     let concurrency = cfg.concurrency();
 
     tracing::info!(
@@ -379,7 +379,7 @@ mod tests {
     }
 
     /// Write a config whose `output_dir` is the temp dir, and pre-create the
-    /// cache file `rel` inside it.
+    /// cached file `rel` inside its `dukascopy/` source directory.
     fn config_with_cache(extra: &str, rel: &str) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("c.toml");
@@ -410,18 +410,20 @@ mod tests {
         (dir, path)
     }
 
-    /// A second run on the same output directory must be refused before it
+    /// A second run on the same source directory must be refused before it
     /// can unlink the first run's scratch files.
     ///
     /// The lock lives in the *pipeline*, so this also pins down that the
     /// refusal surfaces through the public [`run`] entry point instead of
     /// being swallowed by the signal select.
     #[tokio::test]
-    async fn run_refuses_a_second_instance_on_the_same_output_dir() {
+    async fn run_refuses_a_second_instance_on_the_same_source_dir() {
         let (dir, path) = config(
             "symbol = [\"EURUSD\"]\ntimeframe = [\"D1\"]\nstart = \"2025-01-01\"\nend = \"2025-01-01\"\n",
         );
-        let lock = RunLock::acquire(dir.path(), "dukascopy").await.unwrap();
+        let lock = RunLock::acquire(&dir.path().join("dukascopy"), "dukascopy")
+            .await
+            .unwrap();
 
         let err = run(&path).await.unwrap_err();
         assert!(err.to_string().contains("another downloader run"), "{err}");

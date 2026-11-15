@@ -39,7 +39,7 @@ pub(crate) struct RawConfig {
     /// Optional inclusive end date override.
     #[serde(default)]
     pub(crate) end: Option<chrono::NaiveDate>,
-    /// Parent directory of the archive's `data/` tree.
+    /// Shared data root; this downloader appends `binance/`.
     #[serde(default = "default_output_dir")]
     pub(crate) output_dir: PathBuf,
     /// Maximum concurrent downloads.
@@ -54,7 +54,7 @@ pub(crate) struct RawConfig {
 }
 
 fn default_output_dir() -> PathBuf {
-    PathBuf::from(".")
+    PathBuf::from("data")
 }
 
 fn default_concurrency() -> usize {

@@ -113,7 +113,7 @@ struct State {
     loaded: HashSet<String>,
 }
 
-/// A JSON-file-backed cache rooted at one output directory (`{output_dir}/.cache`).
+/// A JSON-file-backed cache rooted at one source directory (`{source_root}/.cache`).
 ///
 /// One instance per run, created in `prepare::run`. Documents are loaded lazily
 /// per domain and kept in memory; every write is persisted immediately, so a
@@ -130,11 +130,11 @@ pub(crate) struct Cache {
 }
 
 impl Cache {
-    /// Root the cache under `output_dir` (documents are created on first use).
+    /// Root the cache under `source_root` (documents are created on first use).
     #[must_use]
-    pub(crate) fn new(output_dir: &Path) -> Self {
+    pub(crate) fn new(source_root: &Path) -> Self {
         Self {
-            base: output_dir.join(".cache"),
+            base: source_root.join(".cache"),
             state: Arc::new(Mutex::new(State::default())),
         }
     }

@@ -62,6 +62,9 @@ fn default_concurrency() -> usize {
 /// Upper bound for the shared download gate (also the client pool size).
 const MAX_CONCURRENCY: usize = 256;
 
+/// Source subdirectory this downloader owns below the shared data root.
+pub(crate) const SOURCE_DIR: &str = "dukascopy";
+
 /// Validated application configuration.
 ///
 /// Construct it with [`AppConfig::load`] or [`AppConfig::from_toml_str`];
@@ -160,10 +163,19 @@ impl AppConfig {
         self.end
     }
 
-    /// Data root directory; the `dukascopy/` prefix is appended automatically.
+    /// Shared data root as configured.
     #[must_use]
     pub fn output_dir(&self) -> &Path {
         &self.output_dir
+    }
+
+    /// Directory this downloader owns: `{output_dir}/dukascopy`.
+    ///
+    /// Data and the run lock live below this root, so a Binance run over the
+    /// same `output_dir` cannot see or lock them.
+    #[must_use]
+    pub fn source_root(&self) -> PathBuf {
+        self.output_dir.join(SOURCE_DIR)
     }
 
     /// Maximum downloads in flight **across the whole run**, not per pair.
@@ -273,6 +285,7 @@ mod tests {
         assert_eq!(cfg.start(), Some(date(2024, 1, 1)));
         assert_eq!(cfg.end(), Some(date(2025, 1, 1)));
         assert_eq!(cfg.output_dir(), Path::new("/tmp/data"));
+        assert_eq!(cfg.source_root(), Path::new("/tmp/data/dukascopy"));
         assert_eq!(cfg.concurrency().get(), 8);
     }
 
@@ -285,6 +298,7 @@ mod tests {
         assert_eq!(cfg.start(), None);
         assert_eq!(cfg.end(), None);
         assert_eq!(cfg.output_dir(), Path::new("data"));
+        assert_eq!(cfg.source_root(), Path::new("data/dukascopy"));
         assert_eq!(cfg.concurrency().get(), 30);
     }
 

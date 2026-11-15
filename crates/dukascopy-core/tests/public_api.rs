@@ -72,7 +72,7 @@ fn urls_destinations_and_task_metadata_stay_in_sync() {
         day(),
         day(),
         &local,
-        Path::new("/out"),
+        Path::new("/out/dukascopy"),
     );
 
     assert_eq!(tasks.len(), 1);
@@ -102,9 +102,10 @@ async fn a_cached_file_is_never_downloaded_twice() {
     std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
     std::fs::write(&cached, b"payload").unwrap();
 
-    let local = scan_local_files(dir.path()).await.unwrap();
+    let source_root = dir.path().join("dukascopy");
+    let local = scan_local_files(&source_root).await.unwrap();
     assert!(
-        local.contains("dukascopy/EURUSD/2025/05/BID_candles_hour_1.bi5"),
+        local.contains("EURUSD/2025/05/BID_candles_hour_1.bi5"),
         "{local:?}"
     );
 
@@ -115,7 +116,7 @@ async fn a_cached_file_is_never_downloaded_twice() {
         day(),
         day(),
         &local,
-        dir.path(),
+        &source_root,
     );
     assert!(tasks.is_empty(), "a cached file must not be re-downloaded");
 }
@@ -131,7 +132,8 @@ async fn the_price_type_is_part_of_the_cache_key() {
     std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
     std::fs::write(&cached, b"payload").unwrap();
 
-    let local = scan_local_files(dir.path()).await.unwrap();
+    let source_root = dir.path().join("dukascopy");
+    let local = scan_local_files(&source_root).await.unwrap();
     let tasks = dukascopy_core::app::build_download_tasks::build_download_tasks(
         &Symbol::new("EURUSD").unwrap(),
         Timeframe::H1,
@@ -139,7 +141,7 @@ async fn the_price_type_is_part_of_the_cache_key() {
         day(),
         day(),
         &local,
-        dir.path(),
+        &source_root,
     );
 
     assert_eq!(tasks.len(), 1);

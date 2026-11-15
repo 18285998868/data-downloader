@@ -112,7 +112,7 @@ async fn run_one(ctx: PairCtx<'_>) -> Result<(), AppError> {
         start,
         closed_end,
         local,
-        cfg.output_dir(),
+        &cfg.source_root(),
     );
 
     if tasks.is_empty() {

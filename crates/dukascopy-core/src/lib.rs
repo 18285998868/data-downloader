@@ -2,7 +2,8 @@
 //!
 //! Downloads raw LZMA-compressed `.bi5` candle files from the
 //! [Dukascopy Datafeed](https://www.dukascopy.com/datafeed) without decoding
-//! them, mirroring the server directory layout under `output_dir/dukascopy/`.
+//! them, mirroring the server directory layout under
+//! `{output_dir}/dukascopy/` (`output_dir` is the shared data root).
 //!
 //! Module layout: [`app`] holds the pipeline ([`app::build_urls`],
 //! [`app::build_download_tasks`], [`app::download`]); [`config`] holds the

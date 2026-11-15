@@ -12,9 +12,11 @@
 //! intervals = ["1m", "1d"]
 //! ```
 //!
-//! `output_dir` is the parent of the archive's `data/` directory. The final
-//! path is `output_dir/data/futures/um/daily/klines/...`, exactly the path the
-//! web page uses.
+//! `output_dir` is the shared data root: every downloader owns one source
+//! subdirectory below it. Binance appends `binance/`, then mirrors the
+//! archive's `data/` tree. The final path is
+//! `output_dir/binance/data/futures/um/daily/klines/...`, exactly the archive
+//! path below the source directory.
 //!
 //! The module is split in three layers:
 //!
@@ -55,6 +57,9 @@ fn parse_str(raw: &str, path: &Path) -> Result<Config, ConfigError> {
         toml::from_str(raw).map_err(|error| ConfigError::invalid(error.to_string()))?;
     Config::try_from(raw).map_err(|error| error.with_path(path))
 }
+
+/// Source subdirectory this downloader owns below the shared data root.
+pub(crate) const SOURCE_DIR: &str = "binance";
 
 /// Validated, normalized configuration.
 ///
@@ -100,10 +105,19 @@ impl Config {
         self.start
     }
 
-    /// Parent directory of the archive's `data/` tree.
+    /// Shared data root as configured.
     #[must_use]
     pub(crate) fn output_dir(&self) -> &Path {
         &self.output_dir
+    }
+
+    /// Directory this downloader owns: `{output_dir}/binance`.
+    ///
+    /// Data, cache documents and the run lock all live below this root, so a
+    /// Dukascopy run over the same `output_dir` cannot see or lock them.
+    #[must_use]
+    pub(crate) fn source_root(&self) -> PathBuf {
+        self.output_dir().join(SOURCE_DIR)
     }
 
     /// Requested maximum number of concurrent downloads.
@@ -224,6 +238,7 @@ intervals = [\"1m\"]
             Some(chrono::NaiveDate::from_ymd_opt(2024, 1, 1).unwrap())
         );
         assert_eq!(cfg.output_dir(), Path::new("/tmp/data"));
+        assert_eq!(cfg.source_root(), Path::new("/tmp/data/binance"));
         assert_eq!(cfg.concurrency(), 64);
         assert_eq!(cfg.jobs().len(), 4);
     }
@@ -241,7 +256,8 @@ intervals = [\"1m\"]
         let cfg = parse(BASE).unwrap();
         assert_eq!(cfg.symbols(), ["BTCUSDT"]);
         assert_eq!(cfg.start(), None);
-        assert_eq!(cfg.output_dir(), Path::new("."));
+        assert_eq!(cfg.output_dir(), Path::new("data"));
+        assert_eq!(cfg.source_root(), Path::new("data/binance"));
         assert_eq!(cfg.concurrency(), 64);
         assert_eq!(cfg.jobs().len(), 1);
     }

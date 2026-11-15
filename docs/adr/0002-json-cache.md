@@ -15,7 +15,7 @@ schema 升级路径。对于这点数据，它提供的并发写能力并不需�
 
 ## 决策
 
-1. 每个 domain 一个 JSON 文档：`{output_dir}/.cache/{domain}.json`。
+1. 每个 domain 一个 JSON 文档：`{output_dir}/binance/.cache/{domain}.json`。
 2. 文档带 `version` 字段；版本不符是 `CacheError::Invalid`，不是静默 miss。
 3. 写入走临时文件 + `fsync` + `rename`，父目录也 `fsync`。
 4. 读写在 `spawn_blocking` 中执行，async 包装不阻塞执行器。

@@ -39,8 +39,6 @@ use crate::config::{BucketKey, PriceType, Symbol, Timeframe, buckets_between};
 /// failing with HTTP 404, reverting this constant to the `www` entry host is
 /// the fix.
 pub(crate) const FEED_BASE: &str = "https://datafeed.dukascopy.com/datafeed";
-/// Local storage root below `output_dir` (our choice, mirrors server path).
-const LOCAL_PREFIX: &str = "dukascopy";
 
 /// A download URL paired with the local path that mirrors it.
 ///
@@ -53,7 +51,7 @@ const LOCAL_PREFIX: &str = "dukascopy";
 pub struct DownloadUrl {
     /// Fully-qualified server URL.
     pub url: String,
-    /// `output_dir`-relative path mirroring the server path.
+    /// Source-root-relative path mirroring the server path.
     pub rel_path: String,
     /// Calendar bucket this file covers.
     pub bucket: BucketKey,
@@ -71,8 +69,8 @@ pub(crate) fn server_path(symbol: &Symbol, price_type: PriceType, bucket: Bucket
 
 /// Generate download URLs for a single symbol/timeframe pair, lazily.
 ///
-/// Local path strictly mirrors the server path below `dukascopy/`. Yields
-/// nothing when `date_start > date_end`.
+/// Local path strictly mirrors the server path below the source root
+/// (`{output_dir}/dukascopy`). Yields nothing when `date_start > date_end`.
 ///
 /// # Examples
 ///
@@ -93,7 +91,7 @@ pub(crate) fn server_path(symbol: &Symbol, price_type: PriceType, bucket: Bucket
 /// assert_eq!(urls.len(), 1);
 /// assert_eq!(
 ///     urls[0].rel_path,
-///     "dukascopy/EURUSD/2025/05/BID_candles_hour_1.bi5"
+///     "EURUSD/2025/05/BID_candles_hour_1.bi5"
 /// );
 /// ```
 pub fn build_urls(
@@ -107,7 +105,7 @@ pub fn build_urls(
         let path = server_path(symbol, price_type, bucket);
         DownloadUrl {
             url: format!("{FEED_BASE}/{path}"),
-            rel_path: format!("{LOCAL_PREFIX}/{path}"),
+            rel_path: path,
             bucket,
         }
     })
@@ -152,7 +150,7 @@ mod tests {
             urls,
             vec![DownloadUrl {
                 url: format!("{FEED_BASE}/EURUSD/2025/BID_candles_day_1.bi5"),
-                rel_path: "dukascopy/EURUSD/2025/BID_candles_day_1.bi5".to_string(),
+                rel_path: "EURUSD/2025/BID_candles_day_1.bi5".to_string(),
                 bucket: BucketKey::new(Timeframe::D1, date(2025, 1, 2)),
             }]
         );
@@ -171,10 +169,7 @@ mod tests {
             urls[0].url,
             format!("{FEED_BASE}/EURUSD/2025/05/ASK_candles_hour_1.bi5")
         );
-        assert_eq!(
-            urls[0].rel_path,
-            "dukascopy/EURUSD/2025/05/ASK_candles_hour_1.bi5"
-        );
+        assert_eq!(urls[0].rel_path, "EURUSD/2025/05/ASK_candles_hour_1.bi5");
     }
 
     #[test]
@@ -186,10 +181,7 @@ mod tests {
             date(2025, 1, 2),
             date(2025, 1, 2),
         );
-        assert_eq!(
-            urls[0].rel_path,
-            "dukascopy/EURUSD/2025/00/02/BID_candles_min_1.bi5"
-        );
+        assert_eq!(urls[0].rel_path, "EURUSD/2025/00/02/BID_candles_min_1.bi5");
     }
 
     /// Guards the host choice itself: we deliberately address the terminal hop
@@ -208,10 +200,7 @@ mod tests {
                 let urls = collect("XAUUSD", pt, tf, date(2021, 2, 3), date(2024, 11, 29));
                 assert_ne!(urls.len(), 0);
                 for u in &urls {
-                    assert_eq!(
-                        u.url,
-                        format!("{FEED_BASE}/{}", &u.rel_path["dukascopy/".len()..])
-                    );
+                    assert_eq!(u.url, format!("{FEED_BASE}/{}", u.rel_path));
                 }
             }
         }
@@ -241,10 +230,10 @@ mod tests {
         assert_eq!(
             paths(&urls),
             vec![
-                "dukascopy/EURUSD/2024/11/30/BID_candles_min_1.bi5",
-                "dukascopy/EURUSD/2024/11/31/BID_candles_min_1.bi5",
-                "dukascopy/EURUSD/2025/00/01/BID_candles_min_1.bi5",
-                "dukascopy/EURUSD/2025/00/02/BID_candles_min_1.bi5",
+                "EURUSD/2024/11/30/BID_candles_min_1.bi5",
+                "EURUSD/2024/11/31/BID_candles_min_1.bi5",
+                "EURUSD/2025/00/01/BID_candles_min_1.bi5",
+                "EURUSD/2025/00/02/BID_candles_min_1.bi5",
             ]
         );
     }
@@ -261,9 +250,9 @@ mod tests {
         assert_eq!(
             paths(&urls),
             vec![
-                "dukascopy/EURUSD/2025/00/BID_candles_hour_1.bi5",
-                "dukascopy/EURUSD/2025/01/BID_candles_hour_1.bi5",
-                "dukascopy/EURUSD/2025/02/BID_candles_hour_1.bi5",
+                "EURUSD/2025/00/BID_candles_hour_1.bi5",
+                "EURUSD/2025/01/BID_candles_hour_1.bi5",
+                "EURUSD/2025/02/BID_candles_hour_1.bi5",
             ]
         );
     }
@@ -293,9 +282,9 @@ mod tests {
         assert_eq!(
             paths(&urls),
             vec![
-                "dukascopy/EURUSD/2023/BID_candles_day_1.bi5",
-                "dukascopy/EURUSD/2024/BID_candles_day_1.bi5",
-                "dukascopy/EURUSD/2025/BID_candles_day_1.bi5",
+                "EURUSD/2023/BID_candles_day_1.bi5",
+                "EURUSD/2024/BID_candles_day_1.bi5",
+                "EURUSD/2025/BID_candles_day_1.bi5",
             ]
         );
     }
@@ -313,10 +302,10 @@ mod tests {
         assert_eq!(
             paths(&urls),
             vec![
-                "dukascopy/EURUSD/2024/10/BID_candles_hour_1.bi5",
-                "dukascopy/EURUSD/2024/11/BID_candles_hour_1.bi5",
-                "dukascopy/EURUSD/2025/00/BID_candles_hour_1.bi5",
-                "dukascopy/EURUSD/2025/01/BID_candles_hour_1.bi5",
+                "EURUSD/2024/10/BID_candles_hour_1.bi5",
+                "EURUSD/2024/11/BID_candles_hour_1.bi5",
+                "EURUSD/2025/00/BID_candles_hour_1.bi5",
+                "EURUSD/2025/01/BID_candles_hour_1.bi5",
             ]
         );
     }
@@ -349,9 +338,9 @@ mod tests {
         assert_eq!(
             paths(&first),
             vec![
-                "dukascopy/EURUSD/2020/00/01/BID_candles_min_1.bi5",
-                "dukascopy/EURUSD/2020/00/02/BID_candles_min_1.bi5",
-                "dukascopy/EURUSD/2020/00/03/BID_candles_min_1.bi5",
+                "EURUSD/2020/00/01/BID_candles_min_1.bi5",
+                "EURUSD/2020/00/02/BID_candles_min_1.bi5",
+                "EURUSD/2020/00/03/BID_candles_min_1.bi5",
             ]
         );
     }

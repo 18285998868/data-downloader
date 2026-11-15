@@ -128,9 +128,9 @@ pub(super) fn d1_job() -> DownloadJob {
     }
 }
 
-/// File names under `{dir}/out/<segments...>`, sorted.
+/// File names under `{dir}/out/binance/<segments...>`, sorted.
 pub(super) fn downloaded_under(dir: &Path, segments: &[&str]) -> Vec<String> {
-    let mut root = dir.join("out");
+    let mut root = dir.join("out").join("binance");
     for segment in segments {
         root.push(segment);
     }

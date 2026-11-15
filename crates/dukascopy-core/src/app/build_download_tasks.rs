@@ -13,8 +13,8 @@ use crate::config::{PriceType, Symbol, Timeframe};
 
 /// Build a list of `DownloadTask`s for a date range, skipping locally-present files.
 ///
-/// `local` holds `output_dir`-relative paths (e.g.
-/// `dukascopy/EURUSD/2025/BID_candles_day_1.bi5`) as produced by
+/// `local` holds source-root-relative paths (e.g.
+/// `EURUSD/2025/BID_candles_day_1.bi5`) as produced by
 /// [`crate::app::scan_local_files`].
 ///
 /// The cache set is generic over its hasher so a caller is free to use a
@@ -32,7 +32,7 @@ use crate::config::{PriceType, Symbol, Timeframe};
 /// let date = chrono::NaiveDate::from_ymd_opt(2025, 1, 2).unwrap();
 /// let tasks = build_download_tasks(
 ///     &symbol, Timeframe::D1, PriceType::Bid, date, date,
-///     &HashSet::new(), Path::new("/tmp/data"),
+///     &HashSet::new(), Path::new("/tmp/data/dukascopy"),
 /// );
 ///
 /// assert_eq!(tasks.len(), 1);
@@ -50,14 +50,14 @@ pub fn build_download_tasks<S: std::hash::BuildHasher>(
     start: chrono::NaiveDate,
     end: chrono::NaiveDate,
     local: &HashSet<String, S>,
-    data_dir: &Path,
+    source_root: &Path,
 ) -> Vec<DownloadTask> {
     build_urls(symbol, price_type, timeframe, start, end)
         .filter(|dl| !local.contains(&dl.rel_path))
         .map(|dl| {
             DownloadTask::new(
                 dl.url,
-                data_dir.join(&dl.rel_path),
+                source_root.join(&dl.rel_path),
                 symbol.clone(),
                 dl.bucket,
             )
@@ -96,7 +96,15 @@ mod tests {
         end: chrono::NaiveDate,
         local: &HashSet<String>,
     ) -> Vec<DownloadTask> {
-        build_download_tasks(&sym(symbol), tf, pt, start, end, local, Path::new("/tmp"))
+        build_download_tasks(
+            &sym(symbol),
+            tf,
+            pt,
+            start,
+            end,
+            local,
+            Path::new("/tmp/dukascopy"),
+        )
     }
 
     #[test]
@@ -121,7 +129,7 @@ mod tests {
 
     #[test]
     fn skips_fully_cached_pair() {
-        let local = local_with(&["dukascopy/EURUSD/2025/BID_candles_day_1.bi5"]);
+        let local = local_with(&["EURUSD/2025/BID_candles_day_1.bi5"]);
         let tasks = build(
             "EURUSD",
             Timeframe::D1,
@@ -135,7 +143,7 @@ mod tests {
 
     #[test]
     fn skips_only_the_cached_day() {
-        let local = local_with(&["dukascopy/EURUSD/2025/00/01/BID_candles_min_1.bi5"]);
+        let local = local_with(&["EURUSD/2025/00/01/BID_candles_min_1.bi5"]);
         let tasks = build(
             "EURUSD",
             Timeframe::M1,
@@ -169,7 +177,7 @@ mod tests {
     /// A cache hit for the BID file must not suppress the ASK file.
     #[test]
     fn price_type_is_part_of_the_cache_key() {
-        let local = local_with(&["dukascopy/EURUSD/2025/BID_candles_day_1.bi5"]);
+        let local = local_with(&["EURUSD/2025/BID_candles_day_1.bi5"]);
         let tasks = build(
             "EURUSD",
             Timeframe::D1,
@@ -189,7 +197,7 @@ mod tests {
 
     #[test]
     fn a_different_symbols_cache_entry_does_not_suppress_this_one() {
-        let local = local_with(&["dukascopy/GBPUSD/2025/BID_candles_day_1.bi5"]);
+        let local = local_with(&["GBPUSD/2025/BID_candles_day_1.bi5"]);
         let tasks = build(
             "EURUSD",
             Timeframe::D1,

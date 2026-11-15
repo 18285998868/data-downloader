@@ -49,17 +49,17 @@ pub enum AppError {
     #[error("config error: {0}")]
     Config(String),
 
-    /// Another live process already holds the run lock on the output directory.
+    /// Another live process already holds the run lock on the source directory.
     ///
     /// The lock is an OS advisory file lock, so the kernel releases it when
     /// the holder exits; the message names the owner for diagnostics.
     #[error(
-        "another downloader run ({owner}) already holds {output_dir} ({lock_path}); \
-         concurrent runs over one output directory are not supported"
+        "another downloader run ({owner}) already holds {root} ({lock_path}); \
+         concurrent runs over one data source are not supported"
     )]
     RunLocked {
-        /// Output directory the lock protects.
-        output_dir: std::path::PathBuf,
+        /// Source directory the lock protects.
+        root: std::path::PathBuf,
         /// Lock file that is held.
         lock_path: std::path::PathBuf,
         /// Human-readable description of the current holder.

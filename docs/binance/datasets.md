@@ -32,13 +32,14 @@
 
 ## 模块三：落盘布局
 
-1. `output_dir` 是归档根目录，即网页 `data/` 的父目录。
+1. `output_dir` 是两个下载器共用的数据根目录；Binance 追加 `binance/`。
 2. 本地路径严格镜像网页路径，没有第二套规则。
 3. 旧版本路径（`data/um/...`）不兼容，需要手工迁移。
+4. 旧配置 `output_dir = "/data/data/binance"` 要改成 `/data/data`，改完数据位置不变。
 
 ```toml
 market = "futures/um"
-output_dir = "path/to/data/binance"
+output_dir = "path/to/data"
 ```
 
 ```text
@@ -51,10 +52,10 @@ path/to/data/binance/data/futures/cm/daily/indexPriceKlines/BTCUSD/1m/BTCUSD-1m-
 
 规则：
 
-- 完整路径 = `output_dir` + `data/{spot|futures/um|futures/cm}/{daily|monthly}/{type}/{SYMBOL}[/{interval}]/{file}`。
+- 完整路径 = `output_dir` + `binance/data/{spot|futures/um|futures/cm}/{daily|monthly}/{type}/{SYMBOL}[/{interval}]/{file}`。
 - K 线类文件名：`SYMBOL-INTERVAL-YYYY-MM[-DD].zip`。
 - 非 K 线类文件名：`SYMBOL-TYPE-YYYY-MM[-DD].zip`。
-- 默认 `output_dir = "."`，即当前目录下的 `data/...`。
+- 默认 `output_dir = "data"`，即当前目录下的 `data/binance/data/...`。
 
 ## 模块四：indexPriceKlines 例外
 

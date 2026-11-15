@@ -40,7 +40,7 @@ cargo nextest run -p dukascopy-core
 
 1. 注册 SIGINT / SIGTERM（先于取锁）。
 2. 读取并校验配置，计算 `start..=end`（纯算术，先于 I/O）。
-3. 获取 `output_dir` 独占运行锁。
+3. 获取 `{output_dir}/dukascopy` 独占运行锁。
 4. 扫描本地缓存，创建全局下载闸门 `DownloadGate(concurrency)`。
 5. 以最多 32 个在途任务调度符号 × 周期组合。
 
@@ -49,7 +49,7 @@ main
   └─ app::run_with
      ├─ termination_signal        SIGINT / SIGTERM (dd-common)
      ├─ AppConfig::load           spawn_blocking
-     ├─ RunLock::acquire          output_dir/.cache/dukascopy.lock
+     ├─ RunLock::acquire          {output_dir}/dukascopy/.cache/dukascopy.lock
      └─ select! { run_pipeline | 信号 }
         ├─ effective_range
         ├─ build_client           dd-common, 支持代理
@@ -72,10 +72,10 @@ main
 
 ## 模块四：运行锁与中断
 
-- 锁是 `output_dir/.cache/dukascopy.lock` 上的 OS advisory lock（flock / `LockFileEx`）。
+- 锁是 `{output_dir}/dukascopy/.cache/dukascopy.lock` 上的 OS advisory lock（flock / `LockFileEx`）。
 - 内核在进程退出时释放锁，`kill -9` 后下一次运行可直接启动，无需手工删任何东西。
 - 锁文件本身不删除：删除正在被其他进程打开的锁文件会造成经典的锁文件竞态。
-- 旧版本的锁目录 `output_dir/.ddd.lock/` 不再使用；确认没有下载在跑后手工删除即可。
+- 旧版本的锁目录 `.ddd.lock/` 不再使用；确认没有下载在跑后手工删除即可。
 - 中断以 `AppError::Interrupted` 非零退出：区间没有交付完成。
 
 ## 模块五：共享设施

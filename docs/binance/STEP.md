@@ -22,7 +22,7 @@ cargo run --release --bin binance-data-downloader -- -c config.toml --verify
    - `symbol` 转大写、排序、去重，字符集限制为 `[A-Za-z0-9_]`；
    - `[[dataset]]` 展开成 `(type, period, interval)` 的 `DownloadJob`；
    - 重复 job、非法 `concurrency`、非法 `not_found_pct_threshold`、`start > end` 均直接报错。
-4. 默认值：`output_dir = "."`、`concurrency = 64`、`end = 昨天（UTC）`；未来的 `end` 截到昨天。
+4. 默认值：`output_dir = "data"`、`concurrency = 64`、`end = 昨天（UTC）`；未来的 `end` 截到昨天。
 5. 业务代码只接触字段私有的 `Config`。
 
 ```bash
@@ -32,10 +32,10 @@ cargo test -p binance-core config
 
 ## 模块三：运行准备
 
-1. `dd_common::lock::RunLock::acquire(output_dir, "binance")` 在 `{output_dir}/.cache/binance.lock` 上取 OS 独占锁（flock / `LockFileEx`）；阻塞 I/O 走 `spawn_blocking`，已有实例运行时立即失败并报出持有者 PID。
-2. `Cache::new(output_dir)` 把缓存根设为 `{output_dir}/.cache`，按域懒加载 JSON 文档。
+1. `source_root = {output_dir}/binance`；`dd_common::lock::RunLock::acquire(source_root, "binance")` 在 `{source_root}/.cache/binance.lock` 上取 OS 独占锁（flock / `LockFileEx`）；阻塞 I/O 走 `spawn_blocking`，已有实例运行时立即失败并报出持有者 PID。
+2. `Cache::new(source_root)` 把缓存根设为 `{source_root}/.cache`，按域懒加载 JSON 文档。
 3. `dd_common::http::build_client` 建共享 HTTP client：连接超时 10s、读超时 60s、整请求超时 300s、连接池空闲 30s。
-4. `dd_common::scan::scan_local_files` 遍历输出目录：
+4. `dd_common::scan::scan_local_files` 遍历 `source_root`：
    - 每 16K 条目分批，避免把整棵树读进内存；
    - 为已存在的 `.zip` 记录相对路径的 128 位哈希；
    - 清理本工具产生且超过 5 分钟的 `{name}.zip.{pid}.tmp`。
@@ -43,7 +43,7 @@ cargo test -p binance-core config
 6. 计算 `end = cfg.resolved_end(dd_common::time::utc_today())`，复制 `symbols` / `jobs` 到 `PreparedRun`，记录批启动日志。
 
 ```bash
-ls -la ../data/binance-smoke/.cache
+ls -la ../data/binance-smoke/binance/.cache
 ```
 
 ## 模块四：起始日解析
@@ -62,8 +62,8 @@ ls -la ../data/binance-smoke/.cache
 6. 收到信号会停止新的查询，并丢弃在途请求。
 
 ```bash
-jq . ../data/binance-smoke/.cache/start_date.json
-jq . ../data/binance-smoke/.cache/archive_start.json
+jq . ../data/binance-smoke/binance/.cache/start_date.json
+jq . ../data/binance-smoke/binance/.cache/archive_start.json
 ```
 
 ## 模块五：下载循环

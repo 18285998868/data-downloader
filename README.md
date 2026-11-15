@@ -17,6 +17,13 @@ cargo build --release
 ./target/release/dukascopy-data-downloader -c config/dukascopy/00.example.toml
 ```
 
+两个下载器共用一个 `output_dir` 根目录，各自追加数据源子目录：
+
+| 数据源 | 落盘路径 |
+| --- | --- |
+| Binance | `{output_dir}/binance/data/{market}/{period}/{type}/...` |
+| Dukascopy | `{output_dir}/dukascopy/{symbol}/...` |
+
 ## 模块二：crate 布局
 
 ```text

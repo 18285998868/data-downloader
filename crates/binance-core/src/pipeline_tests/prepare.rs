@@ -21,7 +21,7 @@ async fn run_refuses_a_concurrently_locked_directory() {
 
     let dir = tempfile::tempdir().unwrap();
     let cfg = config_for(dir.path(), true);
-    let out = dir.path().join("out");
+    let out = dir.path().join("out").join("binance");
     std::fs::create_dir_all(&out).unwrap();
     let _held = RunLock::acquire(&out, "binance").await.unwrap();
 

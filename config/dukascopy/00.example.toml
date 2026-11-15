@@ -1,8 +1,9 @@
 # 配置说明: 全部字段以小写字母开头; 未知键会被拒收(拼错即报错)
 #
-# 目录约定 (重要): output_dir 是数据**根目录**, 程序会自动在其下追加
+# 目录约定 (重要): output_dir 是两个下载器共用的数据**根目录**, Dukascopy 自动追加
 #   dukascopy/{symbol}/{YYYY}[/{MM}[/{DD}]]/{price}_candles_*.bi5
-# 因此不要把 dukascopy 写进 output_dir, 否则会生成重复的嵌套目录:
+# 同一个 output_dir 下, Binance 落到 {output_dir}/binance/, 两者互不覆盖.
+# 不要把 dukascopy 写进 output_dir, 否则会生成重复的嵌套目录:
 #   错误: output_dir = "/data/dukascopy"
 #         → /data/dukascopy/dukascopy/...
 #   正确: output_dir = "/data"
@@ -13,7 +14,7 @@ timeframe = ["D1"] # K线周期, 必填, 可选参数: ["M1","H1","D1","1m","1h"
 # price_type = "BID" # 报价类型, 可选, 默认值: "BID", 可选参数: ["BID","ASK"]
 # start = "2020-01-01" # 起始日期, 可选, 默认值: 2020-01-01, 格式 YYYY-MM-DD
 # end = "2025-12-31" # 截止日期, 可选, 默认值: 昨天, 未来值自动截到昨天, 格式 YYYY-MM-DD
-# output_dir = "data" # 数据根目录(不含 dukascopy), 可选, 默认值: "data", 任意目录路径
+# output_dir = "data" # 共享数据根目录(不含 dukascopy), 可选, 默认值: "data", 任意目录路径
 # concurrency = 30 # **全局**最大并发下载数(所有 symbol×timeframe 组合共享, 不是每 pair 各算一份), 可选, 默认值: 30, 取值 1..=256
 #
 # 注意: 生效区间 = [start, min(end, 昨天)], 超过 15 年(366×15 天)会直接报错退出。

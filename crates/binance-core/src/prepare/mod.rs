@@ -35,7 +35,7 @@ pub(crate) struct PreparedRun {
     pub(crate) cancel: CancelToken,
     /// Base URLs for this run.
     pub(crate) endpoints: Endpoints,
-    /// Held until the run finishes; dropping it releases the output directory.
+    /// Held until the run finishes; dropping it releases the source directory.
     _lock: RunLock,
 }
 
@@ -43,23 +43,24 @@ pub(crate) struct PreparedRun {
 ///
 /// # Errors
 ///
-/// Returns [`AppError`] when the output directory is already locked by another
+/// Returns [`AppError`] when the source directory is already locked by another
 /// run, the HTTP client cannot be built, or the local file scan fails.
 pub(crate) async fn run(
     cfg: &Config,
     endpoints: Endpoints,
     cancel: CancelToken,
 ) -> Result<PreparedRun, AppError> {
-    // Concurrent runs over one output directory are not supported: they would
+    // Concurrent runs over one source directory are not supported: they would
     // contend on the same cache documents and race on destination files. The
     // guard turns that into an immediate, explicit error.
-    let lock = RunLock::acquire(cfg.output_dir(), "binance")
+    let source_root = cfg.source_root();
+    let lock = RunLock::acquire(&source_root, "binance")
         .await
         .map_err(|error| match error {
             LockError::Held { root, owner, .. } => {
                 AppError::Data(crate::error::FailureReport::new(format!(
                     "another downloader run ({owner}) already holds {}; \
-                     concurrent runs over one output directory are not supported",
+                     concurrent runs over one source directory are not supported",
                     root.display()
                 )))
             }
@@ -67,13 +68,13 @@ pub(crate) async fn run(
             LockError::Join(error) => AppError::Join(error),
         })?;
 
-    let cache = Cache::new(cfg.output_dir());
+    let cache = Cache::new(&source_root);
     let client = build_client(
         concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
         HttpTimeouts::default(),
     )?;
     let local = scan_local_files(
-        cfg.output_dir(),
+        &source_root,
         ScanPolicy {
             suffix: ".zip",
             scratch: ScratchPolicy::OlderThan(std::time::Duration::from_mins(5)),

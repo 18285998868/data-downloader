@@ -2,8 +2,9 @@
 //!
 //! Every value here maps **one-to-one** onto a segment of the public archive
 //! path (`https://data.binance.vision/data/...`) and, by design, onto the
-//! local storage path below `output_dir`. There is deliberately no second
-//! layout: what the web page shows is what lands on disk.
+//! local storage path below the source directory (`{output_dir}/binance`).
+//! There is deliberately no second layout: what the web page shows is what
+//! lands on disk.
 
 use std::fmt;
 use std::str::FromStr;
@@ -41,8 +42,9 @@ impl Market {
 
     /// Archive root below the bucket, e.g. `data/futures/um`.
     ///
-    /// The same string is used as the local root below `output_dir`, which is
-    /// what keeps the on-disk tree aligned with the web page.
+    /// The same string is used as the local root below
+    /// `{output_dir}/binance`, which is what keeps the on-disk tree aligned
+    /// with the web page.
     #[must_use]
     pub(crate) const fn archive_root(self) -> &'static str {
         match self {
@@ -583,7 +585,7 @@ impl DownloadJob {
         dir
     }
 
-    /// Path relative to the archive root **and** to `output_dir`.
+    /// Path relative to the archive root **and** to the source directory.
     #[must_use]
     pub(crate) fn rel_path(self, market: Market, symbol: &str, date: NaiveDate) -> String {
         format!(

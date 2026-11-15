@@ -77,7 +77,7 @@ pub(super) async fn run_one(
         start,
         ctx.prepared.end,
         &ctx.prepared.local,
-        ctx.cfg.output_dir(),
+        &ctx.cfg.source_root(),
     );
 
     if tasks.is_empty() {

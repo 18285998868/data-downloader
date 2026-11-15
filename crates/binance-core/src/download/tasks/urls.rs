@@ -1,8 +1,8 @@
 //! Construction of archive download URLs and their local relative paths.
 //!
 //! Both sides use the same relative path: the public archive path
-//! `data/futures/um/daily/klines/...` is also the path below `output_dir`.
-//! There is no separate local layout to keep in sync.
+//! `data/futures/um/daily/klines/...` is also the path below
+//! `{output_dir}/binance`. There is no separate local layout to keep in sync.
 
 use crate::dataset::{DownloadJob, Market};
 
@@ -11,7 +11,7 @@ use crate::dataset::{DownloadJob, Market};
 pub(crate) struct DownloadUrl<'a> {
     /// Full download URL.
     pub url: String,
-    /// Path relative to both the archive root and `output_dir`.
+    /// Path relative to both the archive root and the source directory.
     pub rel_path: String,
     /// Trading pair symbol.
     pub pair: &'a str,

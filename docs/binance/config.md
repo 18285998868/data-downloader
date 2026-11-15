@@ -26,7 +26,7 @@ market = "futures/um" # 必填：spot | futures/um | futures/cm（也接受 um /
 symbol = ["BTCUSDT"]  # 必填：非空，字符集 [A-Za-z0-9_]；运行时转大写、排序、去重
 # start = "2020-01-01" # 可选：缺省=每个 job 自己的归档首日
 # end   = "2025-01-01" # 可选：缺省昨天；未来值截到昨天
-# output_dir = "path/to/data/binance" # 可选：data/ 的父目录；缺省 "."
+# output_dir = "path/to/data" # 可选：共享数据根；Binance 追加 binance/data/；缺省 "data"
 # concurrency = 64 # 可选：0 < c ≤ 1024；单个 pair 内最大并发
 # not_found_pct_threshold = 50.0 # 可选：0 < t ≤ 100；404 占比达到 t 判失败
 
@@ -66,7 +66,8 @@ RUST_LOG=info ./target/release/binance-data-downloader -c config.toml
 ```
 
 仓库内的 [`config/binance/00.smoke.toml`](../../config/binance/00.smoke.toml) 固定 7 天窗口，
-并把 `output_dir` 指向仓库外的 `../data/binance-smoke`，用于在仓库根目录做一次真实冒烟：
+并把 `output_dir` 指向仓库外的 `../data/binance-smoke`（数据落到
+`../data/binance-smoke/binance/data/`），用于在仓库根目录做一次真实冒烟：
 
 ```bash
 RUST_LOG=info cargo run --release --bin binance-data-downloader -- -c config/binance/00.smoke.toml
