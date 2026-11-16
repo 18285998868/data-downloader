@@ -27,7 +27,7 @@ cargo build --release
 ## 模块二：crate 布局
 
 ```text
-crates/dd-common/          共享基础设施：retry / http / transfer / scan / lock / signal / config / time
+crates/dd-common/          共享基础设施：retry / http / transfer / scan / disk / lock / signal / config / time
 crates/binance-core/       Binance 下载引擎（包名 binance-core）
 crates/dukascopy-core/     Dukascopy 下载引擎（包名 dukascopy-core）
 crates/data-downloader-cli/ 三个二进制的入口，只做参数解析、日志、退出码
@@ -47,10 +47,12 @@ cargo tree -p data-downloader-cli --depth 1
 1. 本地与 CI 共用 `scripts/check.sh`：fmt、check、clippy（全特性/无默认特性）、nextest、doctest、doc、deny、audit。
 2. 任何警告按失败处理；`--locked` 保证依赖与 `Cargo.lock` 一致。
 3. 不声明 MSRV：`rust-toolchain.toml` 固定 stable。
+4. 真实端点冒烟是独立脚本 `scripts/smoke.sh`（需要公网），不进入门禁。
 
 ```bash
 ./scripts/check.sh
 ./scripts/check.sh --ci
+./scripts/smoke.sh --all
 ```
 
 ## 模块四：文档

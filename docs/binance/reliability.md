@@ -31,7 +31,7 @@ https://s3-ap-northeast-1.amazonaws.com/data.binance.vision?delimiter=/&max-keys
 
 1. 404 单次即止，不重试。
 2. 配置 `not_found_pct_threshold = t` 后，本轮 404 占比达到 `t` 即判失败。
-3. 取消导致样本不完整时不应用阈值，避免 Ctrl-C 把正常续传变成失败。
+3. 取消导致样本不完整时不应用阈值，避免 Ctrl-C 被误判为覆盖率失败；取消本身仍以退出码 `1` 结束。
 4. 未配置阈值时，全 404（下载量为 0）仍然判失败；部分 404 仍按容忍处理。
 
 ```toml
@@ -41,7 +41,7 @@ not_found_pct_threshold = 50.0
 ## 模块四：取消与并发
 
 1. 一个取消 token 同时被三处观察：起始日预取、`symbol × job` 循环、每个在途下载。
-2. SIGINT 与 SIGTERM 都接入同一个 token；取消不算失败，退出码 `0`；已落盘文件有效。
+2. SIGINT 与 SIGTERM 都接入同一个 token；取消不算数据失败，但退出码为 `1`（未交付完整窗口，重跑可续传）；已落盘文件有效。
 3. 每个在途下载占 2 个 fd（socket + 临时文件），实际并发为
    `min(config.concurrency, (RLIMIT_NOFILE - 64) / 2, 1024)`，收紧时打 WARN。
 4. 同一 `output_dir` 的 `binance/` 源目录同时只允许一个进程；第二个进程立即失败并报出持有者 PID。
@@ -61,6 +61,8 @@ not_found_pct_threshold = 50.0
 6. 先写 `{dest}.{pid}.tmp`，校验 sha256、魔数与 `Content-Length`，`fsync` 后 `rename` 原子替换
    （`dd_common::transfer::TempFile`）。
 7. 崩溃残留的 `.tmp` 在下次扫描时按 mtime 超过 5 分钟回收。
+8. 写入前按 `Content-Length` 检查目标文件系统：不足「响应体 + 8 MiB 余量」即永久失败，报出所需/可用字节；
+   启动时可用空间低于 256 MiB 只打 WARN，读取失败也不阻断运行。
 
 ## 模块六：系统性故障
 
@@ -86,19 +88,22 @@ not_found_pct_threshold = 50.0
 | 连接停滞 | 读超时 60s（可配）；整请求默认不设上限，避免误杀大文件 |
 | 起始日源故障 | 连续 2 次源级失败后本轮熔断，其余 symbol 快速降级 |
 | 并发超过 fd 上限 | 按 `RLIMIT_NOFILE` 收紧并发 |
+| 目标盘空间不足 | 启动 WARN；单文件按 `Content-Length` + 8 MiB 余量预检，不足即失败 |
 | 崩溃残留 `.tmp` | 下次扫描按 mtime 超过 5 分钟回收 |
 | 落盘中断 | 临时文件 + `fsync` + `rename` 原子替换 |
 | 日期游标溢出 | `checked_add_*`，越界即停，不 panic |
 
-## 模块八：退出码
+## 模块八：退出码与运行摘要
 
-1. `0`：全部成功，或被 Ctrl-C 取消。
-2. `1`：配置错误、起始日解析致命失败、下载失败、全 404、404 占比超阈值。
-3. 错误输出到 stderr；成功摘要输出到 stdout。
+1. `0`：全部成功且覆盖完整。
+2. `1`：配置错误、起始日解析致命失败、下载失败、全 404、404 占比超阈值，或被 Ctrl-C / SIGTERM 取消。
+3. 错误输出到 stderr；每次运行结束（含失败与取消）原子写 `{source_root}/.cache/last-run.json`，
+   `status` 为 `ok` / `failed` / `cancelled`，与退出码一致；锁冲突的第二个进程不写，避免覆盖持锁运行的摘要。
 
 ```bash
 RUST_LOG=info ./target/release/binance-data-downloader -c config.toml
 echo $?
+jq . ../data/binance-smoke/binance/.cache/last-run.json
 ```
 
 ## 模块九：代理

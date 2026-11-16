@@ -8,6 +8,7 @@
 //! - [`http`] — client construction and status classification,
 //! - [`transfer`] — two-phase atomic streaming to disk,
 //! - [`scan`] — an output-tree scan with scratch cleanup,
+//! - [`disk`] — free space on the filesystem a download writes to,
 //! - [`limits`] — concurrency capped by the process descriptor limit,
 //! - [`lock`] — a single-instance run lock,
 //! - [`signal`] — termination-signal handling,
@@ -19,6 +20,7 @@
 //! infrastructure.
 
 pub mod config;
+pub mod disk;
 pub mod http;
 pub mod limits;
 pub mod lock;

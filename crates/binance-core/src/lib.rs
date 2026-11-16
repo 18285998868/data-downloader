@@ -10,7 +10,8 @@
 //! `docs/binance/`; this crate only documents its own modules.
 //!
 //! Module layout: `app` is the five-step pipeline — `config`, `prepare`,
-//! `start_dates`, `download` and `report`; supporting modules are `cache`,
+//! `start_dates`, `download` and `report`; `summary` writes the
+//! machine-readable run document; supporting modules are `cache`,
 //! `cancel`, `dataset`, `endpoints`, `error`, `limits` and `verify`. Retry,
 //! HTTP, scanning, locking, process limits and signal handling come from
 //! `dd-common`. The
@@ -33,6 +34,7 @@ mod limits;
 mod prepare;
 mod report;
 mod start_dates;
+mod summary;
 mod verify;
 
 #[cfg(test)]

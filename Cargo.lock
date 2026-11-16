@@ -441,6 +441,7 @@ dependencies = [
  "chrono",
  "reqwest",
  "rlimit",
+ "rustix",
  "serde",
  "tempfile",
  "tokio",

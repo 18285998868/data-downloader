@@ -29,6 +29,18 @@ pub(crate) enum DownloadError {
         /// Why it failed.
         reason: String,
     },
+    /// The response body does not fit on the destination filesystem.
+    #[error(
+        "not enough free disk space for {url}: needs {needed} bytes, only {available} available"
+    )]
+    InsufficientSpace {
+        /// URL whose body does not fit.
+        url: String,
+        /// Bytes the body still needs.
+        needed: u64,
+        /// Bytes the filesystem reports as available.
+        available: u64,
+    },
     /// The run was cancelled before the file landed.
     #[error("cancelled")]
     Cancelled,
@@ -41,6 +53,17 @@ impl From<DownloadError> for AppError {
             DownloadError::Io(error) => Self::Io(error),
             DownloadError::NotFound { url } => Self::NotFound { url },
             DownloadError::Failed { url, reason } => Self::DownloadFailed { url, reason },
+            DownloadError::InsufficientSpace {
+                url,
+                needed,
+                available,
+            } => Self::DownloadFailed {
+                url,
+                reason: format!(
+                    "not enough free disk space: needs {needed} bytes, \
+                     only {available} available"
+                ),
+            },
             DownloadError::Cancelled => Self::Cancelled,
         }
     }

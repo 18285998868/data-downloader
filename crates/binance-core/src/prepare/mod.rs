@@ -69,6 +69,28 @@ pub(crate) async fn run(
         })?;
 
     let cache = Cache::new(&source_root);
+    // A batch can write tens of gigabytes. Surface the free space while the
+    // run is still cheap to move or cancel; the per-file check in
+    // `download::fetch::stream` is the enforceable guard, this is the early
+    // warning. A probe that fails is not a reason to fail the run.
+    match dd_common::disk::available_bytes(&source_root) {
+        Ok(available) => {
+            let available_mib = available / (1024 * 1024);
+            if available < crate::limits::MIN_FREE_BYTES {
+                tracing::warn!(
+                    available_mib,
+                    required_mib = crate::limits::MIN_FREE_BYTES / (1024 * 1024),
+                    "low free disk space at the source root; large archives may fail",
+                );
+            } else {
+                tracing::info!(available_mib, "free disk space at the source root");
+            }
+        }
+        Err(error) => tracing::warn!(
+            error = %error,
+            "could not read free disk space; skipping the precheck",
+        ),
+    }
     let client = build_client(
         concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
         cfg.http(),

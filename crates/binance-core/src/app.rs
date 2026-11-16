@@ -10,6 +10,7 @@ use crate::endpoints::Endpoints;
 use crate::prepare;
 use crate::report;
 use crate::start_dates;
+use crate::summary;
 
 /// Options that tune a single run.
 #[derive(Debug, Clone, Copy, Default)]
@@ -61,6 +62,7 @@ impl RunOptions {
 /// 2. Scan existing local files (once)
 /// 3. Resolve one start date per (symbol, job)
 /// 4. Iterate symbol (serial) → job (serial), downloading missing files
+/// 5. Decide the outcome and write `{output_dir}/binance/.cache/last-run.json`
 ///
 /// # Errors
 ///
@@ -70,8 +72,11 @@ impl RunOptions {
 /// consecutive pair failures (likely a systemic outage) instead of retrying
 /// every remaining pair.
 ///
-/// A run cancelled with Ctrl-C is **not** an error: files already on disk stay
-/// valid and a re-run resumes from them.
+/// A run cancelled with Ctrl-C returns [`AppError::Cancelled`]: files already
+/// on disk stay valid and a re-run resumes from them, but the exit code is
+/// non-zero so automation does not mistake an interrupted run for a complete
+/// download. Writing the JSON summary is best effort and never changes the
+/// result.
 ///
 /// # Examples
 ///
@@ -110,6 +115,9 @@ async fn run_pipeline(
     cancel: CancelToken,
     options: &RunOptions,
 ) -> Result<(), AppError> {
+    // The clock starts before config loading so the summary covers the whole
+    // run, not only the download loop.
+    let timing = summary::RunTiming::start();
     let cfg = config::load(config_path).await?;
     let prepared = prepare::run(&cfg, endpoints, cancel).await?;
     let dates = start_dates::resolve(&prepared, &cfg).await;
@@ -117,8 +125,15 @@ async fn run_pipeline(
         zip: options.verify,
         sha256: !options.skip_checksum,
     };
-    let summary = download::run(&prepared, &cfg, &dates, checks).await;
-    report::finish(&prepared, &cfg, &dates, &summary)
+    let batch = download::run(&prepared, &cfg, &dates, checks).await;
+    let report = report::finish(&prepared, &cfg, &dates, &batch, timing);
+    // The summary never changes the outcome: a monitor that cannot read it is a
+    // problem to surface, not a reason to report a successful batch as failed.
+    match summary::write(&cfg, &report.summary).await {
+        Ok(path) => tracing::info!(summary = %path.display(), "wrote run summary"),
+        Err(error) => tracing::warn!(%error, "could not write the run summary"),
+    }
+    report.result
 }
 
 /// Test-only entry point: the same pipeline, redirected at a mock exchange.

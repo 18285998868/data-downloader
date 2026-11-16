@@ -1,5 +1,6 @@
 //! Cooperative cancellation: every stage must observe the token, and a
-//! cancelled run is not a failed run.
+//! cancelled run is neither a data failure nor a success: it exits non-zero
+//! with [`crate::AppError::Cancelled`].
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -7,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, ResponseTemplate};
 
+use crate::AppError;
 use crate::app::run_with_endpoints;
 use crate::cache::Cache;
 use crate::cancel::CancelToken;
@@ -51,8 +53,8 @@ async fn run_stops_promptly_when_cancelled() {
         .await
         .expect("cancellation must not wait for the delayed response")
         .unwrap();
-    // Cancellation is not a failure.
-    result.unwrap();
+    // Cancellation is not a data failure, but it is not a success either.
+    assert!(matches!(result, Err(AppError::Cancelled)), "got {result:?}");
     assert_eq!(downloaded(dir.path()), Vec::<String>::new());
 }
 
@@ -147,7 +149,8 @@ async fn a_cancelled_run_schedules_no_further_pair() {
         signaller.cancel();
     });
 
-    run_with_endpoints(&cfg, endpoints, cancel).await.unwrap();
+    let result = run_with_endpoints(&cfg, endpoints, cancel).await;
+    assert!(matches!(result, Err(AppError::Cancelled)), "got {result:?}");
     // Only the first pair was ever scheduled: the second job was
     // never requested.
     assert_eq!(calls.load(Ordering::Relaxed), 1);
@@ -168,7 +171,8 @@ async fn a_cancelled_run_does_not_apply_the_not_found_threshold_to_a_partial_sam
 
     // One 404 is observed, then the next (slow) request is cancelled. The
     // partial sample is 1/3 = 33%, above the 10% threshold, but Ctrl-C is
-    // not a coverage failure and must not turn the run into an error.
+    // not a coverage verdict: the run must end as Cancelled, not as a data
+    // failure built from the partial sample.
     let (endpoints, server) = mock_exchange().await;
     mock_fapi(
         &server,
@@ -231,7 +235,7 @@ async fn a_cancelled_run_does_not_apply_the_not_found_threshold_to_a_partial_sam
     )
     .await
     .expect("cancellation must stop the slow second download");
-    result.unwrap();
+    assert!(matches!(result, Err(AppError::Cancelled)), "got {result:?}");
 }
 
 #[tokio::test]
@@ -253,6 +257,7 @@ async fn run_starts_no_pair_when_the_token_is_already_cancelled() {
     let cancel = CancelToken::new();
     cancel.cancel();
 
-    run_with_endpoints(&cfg, endpoints, cancel).await.unwrap();
+    let result = run_with_endpoints(&cfg, endpoints, cancel).await;
+    assert!(matches!(result, Err(AppError::Cancelled)), "got {result:?}");
     assert_eq!(downloaded(dir.path()), Vec::<String>::new());
 }

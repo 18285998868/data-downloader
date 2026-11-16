@@ -15,7 +15,8 @@
 //!   rules;
 //! * [`start_dates`] — API/archive resolution and its degradation rules;
 //! * [`cancel`] — cooperative cancellation at every stage;
-//! * [`prepare`] — the exclusive directory lock.
+//! * [`prepare`] — the exclusive directory lock;
+//! * [`summary`] — the machine-readable run summary.
 //!
 //! [`harness`] holds the shared mock server and fixtures.
 
@@ -24,3 +25,4 @@ mod downloads;
 mod harness;
 mod prepare;
 mod start_dates;
+mod summary;

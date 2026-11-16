@@ -6,7 +6,7 @@
 2. `data_downloader_cli::binance::Cli` 解析参数：`-c/--config` 必填，`--verify`、`--no-checksum` 可选。
 3. 组装 `RunOptions`（sha256 校验默认开启，`--no-checksum` 关闭），调用 `binance_core::run_with_options`。
 4. `run_with_options` 创建 `CancelToken`、安装信号处理器（SIGINT + SIGTERM），再以 `Endpoints::live()` 进入 `run_pipeline`。
-5. `run_pipeline` 顺序执行五步：`config::load` → `prepare::run` → `start_dates::resolve` → `download::run` → `report::finish`。
+5. `run_pipeline` 顺序执行五步：`config::load` → `prepare::run` → `start_dates::resolve` → `download::run` → `report::finish`；最后把机器可读摘要原子写到 `{source_root}/.cache/last-run.json`（写失败只告警，不改变退出码）。
 
 ```bash
 cargo run --release --bin binance-data-downloader -- -c config.toml
@@ -41,7 +41,8 @@ cargo test -p binance-core config
    - 为已存在的 `.zip` 记录相对路径的 128 位哈希；
    - 清理本工具产生且超过 5 分钟的 `{name}.zip.{pid}.tmp`。
 5. 用 `RLIMIT_NOFILE` 计算并发上限：`(soft - 64) / 2`，夹在 `1..=1024`；低于配置值时告警。
-6. 计算 `end = cfg.resolved_end(dd_common::time::utc_today())`，复制 `symbols` / `jobs` 到 `PreparedRun`，记录批启动日志。
+6. 读取 `source_root` 所在文件系统的可用空间：低于 256 MiB 打 WARN，读取失败只告警；真正的拦截在单文件写入前。
+7. 计算 `end = cfg.resolved_end(dd_common::time::utc_today())`，复制 `symbols` / `jobs` 到 `PreparedRun`，记录批启动日志。
 
 ```bash
 ls -la ../data/binance-smoke/binance/.cache
@@ -86,6 +87,7 @@ jq . ../data/binance-smoke/binance/.cache/archive_start.json
 6. 单文件（`download/fetch/stream.rs`）：
    - 先取 `<url>.CHECKSUM` 并解析 sha256；sidecar 缺失按该文件 404 处理，格式错误永久失败；
    - 用 `dd_common::transfer::TempFile` 写入 `{dest}.{pid}.tmp`，失败或取消在 drop 时删除；
+   - 写入前按 `Content-Length` 检查目标文件系统剩余空间：不足「响应体 + 8 MiB 余量」时该文件永久失败，报出所需/可用字节，不写半截、不重试；
    - 流式写入时同步计算 sha256，与 sidecar 不一致则重试，绝不落盘；
    - 在 120s 重试窗口内重试瞬时错误（`dd_common::retry`），并遵守 `Retry-After`；默认退避带抖动；404 永久失败且不重试；
    - 传输中断后保留下载中的临时文件，下次尝试用 `Range: bytes={已收字节}-` 续传；
@@ -101,9 +103,9 @@ jq . ../data/binance-smoke/binance/.cache/archive_start.json
 find ../data/binance-smoke -name '*.zip' | head
 ```
 
-## 模块六：报告与退出码
+## 模块六：报告、摘要与退出码
 
-1. `report::finish` 汇总 pair 统计与起始日错误。
+1. `report::finish` 汇总 pair 统计与起始日错误，判定结果并生成 `RunSummary`。
 2. 404 只告警；degraded 只告警并列出 `symbol/job@start`。
 3. 满足任一条件即判失败：
    - 有 symbol 起始日解析失败；
@@ -112,12 +114,17 @@ find ../data/binance-smoke -name '*.zip' | head
    - 404 占比达到 `not_found_pct_threshold`（整批被取消且未完成时不应用该阈值）。
 4. 失败返回 `AppError::Data(FailureReport)`；起始日与 pair 两个来源各自最多保留 20 条明细。
 5. 退出码：
-   - `0`：成功；或用户取消（SIGINT / SIGTERM）且没有其他失败（已下载文件保持有效，可重跑续传）；
-   - `1`：配置、I/O、网络或数据失败；
+   - `0`：全部成功且覆盖完整；
+   - `1`：配置、I/O、网络或数据失败；或用户取消（SIGINT / SIGTERM，已下载文件保持有效，重跑续传）；
    - `2`：命令行参数错误（clap 默认行为）。
+6. 每次运行结束（含失败与取消）原子写 `{source_root}/.cache/last-run.json`：schema 版本、`status`
+   （`ok` / `failed` / `cancelled`）、起止时间与耗时、市场、`output_dir` / `source_root`、symbol/job 数、
+   totals、404 占比、失败 pair 与起始日数、degraded 列表、是否提前熔断、错误明细（最多 20 条）与是否截断。
+   锁冲突的第二个进程不写，避免覆盖持锁运行的摘要。
 
 ```bash
 RUST_LOG=info ./target/release/binance-data-downloader -c config.toml; echo "exit=$?"
+jq . ../data/binance-smoke/binance/.cache/last-run.json
 ```
 
 ## 模块七：独立校验器
@@ -139,12 +146,15 @@ cargo run --release --bin binance-data-verify -- --dir ../data/binance-smoke --j
 2. 用固定 7 天窗口的冒烟配置验证完整链路，输出写到仓库外的隔离目录。
 3. 重复执行，验证幂等与缓存命中。
 4. 独立校验产物。
+5. 检查摘要 `status` 为 `ok`。
 
 ```bash
 ./scripts/check.sh
+./scripts/smoke.sh --binance
 RUST_LOG=info cargo run --release --bin binance-data-downloader -- -c config/binance/00.smoke.toml
 RUST_LOG=info cargo run --release --bin binance-data-downloader -- -c config/binance/00.smoke.toml
 ./target/release/binance-data-verify --dir ../data/binance-smoke
+jq -r .status ../data/binance-smoke/binance/.cache/last-run.json
 ```
 
 ## 模块九：代码地图与延伸阅读

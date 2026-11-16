@@ -155,11 +155,13 @@ pub enum AppError {
     #[error("task join error: {0}")]
     Join(#[from] tokio::task::JoinError),
 
-    /// The run was cancelled (Ctrl-C) before this operation finished.
+    /// The run was cancelled (SIGINT/SIGTERM) before it finished.
     ///
-    /// Cancellation is not a failure: it propagates so an in-flight download can
-    /// abandon its temp file, and callers count it separately from
-    /// [`AppError::DownloadFailed`].
+    /// Cancellation propagates so an in-flight download can abandon its temp
+    /// file. It is not a data failure, but the run exits non-zero: an
+    /// interrupted run did not deliver the requested window, and a caller that
+    /// only looks at the exit code must not mistake it for a complete
+    /// download. Files already on disk stay valid, so a re-run resumes.
     #[error("cancelled")]
     Cancelled,
 }

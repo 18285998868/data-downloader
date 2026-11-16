@@ -1,6 +1,7 @@
 //! Single-file download: retry policy, content validation, resume and atomic
 //! landing.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
@@ -16,6 +17,7 @@ use super::validate;
 use crate::cancel::CancelToken;
 use crate::download::DownloadError;
 use crate::download::tasks::DownloadTask;
+use crate::limits::has_disk_room;
 
 /// A body that was interrupted and can be continued with a `Range` request.
 ///
@@ -319,6 +321,24 @@ async fn attempt(
         resp.content_length()
     };
 
+    // A known-length body must fit next to the files already on disk. The
+    // check runs before the first byte is written, so a nearly full volume
+    // fails one file with a clear reason instead of filling up mid-batch.
+    // Unknown lengths (chunked responses) are left to the filesystem.
+    if let Some(total) = expected_len {
+        let needed = total.saturating_sub(offset);
+        if let Err(shortfall) = ensure_disk_room(&task.dest, needed) {
+            return (
+                Err(RetryError::Permanent(DownloadError::InsufficientSpace {
+                    url,
+                    needed: shortfall.needed,
+                    available: shortfall.available,
+                })),
+                None,
+            );
+        }
+    }
+
     let mut partial = if let Some(partial) = partial.take() {
         partial
     } else {
@@ -461,6 +481,42 @@ fn fail_transient(url: &str, reason: impl Into<String>) -> RetryError<DownloadEr
             reason: reason.into(),
         },
         retry_after: None,
+    }
+}
+
+/// A body that does not fit next to what is already on disk.
+struct DiskShortfall {
+    /// Bytes the body still needs.
+    needed: u64,
+    /// Bytes the filesystem reports as available.
+    available: u64,
+}
+
+/// Check the destination filesystem before a known-length body is written.
+///
+/// A filesystem that cannot report free space is treated as unknown, not as
+/// full: failing a download because the probe failed would turn an
+/// observation into a hard error, and the write itself surfaces `ENOSPC`.
+fn ensure_disk_room(dest: &Path, needed: u64) -> Result<(), DiskShortfall> {
+    let probe = dest
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let available = match dd_common::disk::available_bytes(probe) {
+        Ok(available) => available,
+        Err(error) => {
+            tracing::debug!(
+                path = %probe.display(),
+                %error,
+                "could not read free disk space; skipping the check",
+            );
+            return Ok(());
+        }
+    };
+    if has_disk_room(needed, available) {
+        Ok(())
+    } else {
+        Err(DiskShortfall { needed, available })
     }
 }
 

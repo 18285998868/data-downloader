@@ -25,6 +25,13 @@ cargo --version
 门禁顺序：fmt → check → clippy（全特性 / 无默认特性）→ nextest → doctest → doc →
 cargo-deny → cargo-audit。
 
+真实端点冒烟需要公网，独立于门禁，按需运行：
+
+```bash
+./scripts/smoke.sh --all       # Binance + Dukascopy
+./scripts/smoke.sh --binance   # 只跑 Binance
+```
+
 说明：
 
 - 仓库没有基准，门禁不执行空转的 `cargo bench --no-run`；新增 `benches/` 后应把该步骤加回。

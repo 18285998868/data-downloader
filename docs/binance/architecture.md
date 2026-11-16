@@ -6,7 +6,7 @@
 2. `prepare`：取输出目录单实例锁、建 HTTP client、扫描本地文件、裁剪并发。
 3. `start_dates`：并发解析每个 `(symbol, job)` 的起始日，结果缓存 30 天。
 4. `download`：`symbol × job` 串行循环，pair 内按 `concurrency` 并发下载。
-5. `report`：汇总统计，决定 `Ok` 或 `Err(Data(FailureReport))`。
+5. `report`：汇总统计，决定 `Ok` / `Err(Data(FailureReport))` / `Err(Cancelled)`；`summary` 把结果写成 JSON。
 
 ```bash
 cargo nextest run -p binance-core
@@ -41,13 +41,14 @@ crates/binance-core/src/  下载引擎（包名 binance-core）
       checksum.rs       .CHECKSUM 解析、流式 sha256 校验
       validate.rs       zip magic / Content-Length / 可选 zip 校验
     error.rs            单文件下载错误
-  report.rs             成功/失败判定与 FailureReport
+  report.rs             成功/失败/取消判定、FailureReport、RunSummary 组装
+  summary.rs            运行摘要 JSON（原子写 {source_root}/.cache/last-run.json）
   dataset.rs            Market / Period / Interval / DatasetKind / DownloadJob
   cache.rs              JSON 文件 KV 缓存（CacheError）
   limits.rs             错误明细上限（并发上限在 dd-common::limits）
   endpoints.rs          生产/测试端点
   verify.rs             zip 中央目录校验
-  pipeline_tests/       端到端测试：downloads / start_dates / cancel / prepare
+  pipeline_tests/       端到端测试：downloads / start_dates / cancel / prepare / summary
 crates/data-downloader-cli/src/  三个二进制的入口（包名 data-downloader-cli）
   lib.rs                可供测试的库入口
   binance.rs            下载器 clap 参数
@@ -65,7 +66,7 @@ crates/binance-core/tests/public_api.rs  公开接口集成测试
 ## 模块三：依赖方向
 
 1. `data-downloader-cli` 依赖 `binance-core` 与 `dukascopy-core`；两个 core 互不依赖。
-2. 两个 core 依赖 `dd-common`：重试、HTTP、原子落盘、扫描、运行锁、信号、TOML 加载、UTC 日历。
+2. 两个 core 依赖 `dd-common`：重试、HTTP、原子落盘、扫描、运行锁、信号、磁盘空间、TOML 加载、UTC 日历。
 3. `dd-common` 只放与数据源无关的系统设施，不含 symbol / timeframe / dataset 等业务名词。
 4. 核心 crate 不读环境变量、不初始化 tracing subscriber、不调用 `process::exit`。
 5. 二进制只做参数解析、日志初始化、调用库、映射退出码。

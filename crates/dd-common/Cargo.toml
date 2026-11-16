@@ -17,6 +17,7 @@ tracing.workspace = true
 ahash.workspace = true
 walkdir.workspace = true
 rlimit.workspace = true
+rustix.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
