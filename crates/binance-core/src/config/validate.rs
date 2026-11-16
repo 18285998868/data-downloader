@@ -8,10 +8,12 @@
 
 use std::collections::HashSet;
 
+use dd_common::http::HttpTimeouts;
+
 use crate::dataset::{DownloadJob, Market};
 
 use super::error::ConfigError;
-use super::raw::{RawConfig, RawDataset};
+use super::raw::{RawConfig, RawDataset, RawHttp};
 use super::{Config, MAX_CONCURRENCY};
 
 impl TryFrom<RawConfig> for Config {
@@ -26,6 +28,7 @@ impl TryFrom<RawConfig> for Config {
             output_dir,
             concurrency,
             not_found_pct_threshold,
+            http,
             dataset,
         } = raw;
 
@@ -38,6 +41,7 @@ impl TryFrom<RawConfig> for Config {
             end,
             not_found_pct_threshold,
         )?;
+        let http = http_timeouts(http)?;
         let mut dataset = dataset;
         let jobs = expand_jobs(&mut dataset, market)?;
         let symbols = normalize_symbols(symbol);
@@ -55,9 +59,43 @@ impl TryFrom<RawConfig> for Config {
             output_dir,
             concurrency,
             not_found_pct_threshold,
+            http,
             jobs,
         })
     }
+}
+
+/// Validate the optional `[http]` table and compile it into client timeouts.
+///
+/// Zero is a meaningful value only for the two optional caps: it disables
+/// them. A zero connect timeout would make every request fail immediately, so
+/// it is rejected.
+fn http_timeouts(raw: RawHttp) -> Result<HttpTimeouts, ConfigError> {
+    if raw.connect_timeout_secs == 0 || raw.connect_timeout_secs > 600 {
+        return Err(ConfigError::invalid(format!(
+            "http.connect_timeout_secs must be in 1..=600, got {}",
+            raw.connect_timeout_secs
+        )));
+    }
+    if raw.read_timeout_secs > 86_400 {
+        return Err(ConfigError::invalid(format!(
+            "http.read_timeout_secs must be at most 86400, got {}",
+            raw.read_timeout_secs
+        )));
+    }
+    if raw.request_timeout_secs > 86_400 {
+        return Err(ConfigError::invalid(format!(
+            "http.request_timeout_secs must be at most 86400, got {}",
+            raw.request_timeout_secs
+        )));
+    }
+    let seconds = |value: u64| (value > 0).then(|| std::time::Duration::from_secs(value));
+    Ok(HttpTimeouts {
+        connect: std::time::Duration::from_secs(raw.connect_timeout_secs),
+        read: seconds(raw.read_timeout_secs),
+        request: seconds(raw.request_timeout_secs),
+        ..HttpTimeouts::default()
+    })
 }
 
 /// Checks that need only the scalar fields.

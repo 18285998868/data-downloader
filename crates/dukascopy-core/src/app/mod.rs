@@ -222,7 +222,7 @@ async fn run_pipeline(
             HttpTimeouts {
                 connect: std::time::Duration::from_secs(30),
                 read: None,
-                request: std::time::Duration::from_secs(30),
+                request: Some(std::time::Duration::from_secs(30)),
                 ..HttpTimeouts::default()
             },
         )

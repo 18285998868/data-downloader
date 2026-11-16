@@ -36,6 +36,44 @@ pub(crate) enum StartDateError {
     /// The S3 bucket listing is not parseable.
     #[error("archive listing is unparseable: {0}")]
     Listing(String),
+    /// The lookup exhausted its retry window without an answer.
+    #[error("retry window elapsed for {url}")]
+    Exhausted {
+        /// URL that did not answer in time.
+        url: String,
+    },
+    /// The source was declared unavailable for this run after repeated
+    /// exhausted lookups; no request was made.
+    #[error("{name} unavailable after repeated failures")]
+    Unavailable {
+        /// Human-readable source name.
+        name: &'static str,
+    },
+}
+
+impl StartDateError {
+    /// Whether this failure says something about the health of the whole
+    /// source, rather than about one symbol or one response body.
+    ///
+    /// Only network-level failures count: an unknown symbol, an unparseable
+    /// body or a bad timestamp is a property of that one lookup and must not
+    /// trip the circuit for every other symbol.
+    pub(crate) fn counts_towards_circuit(&self) -> bool {
+        match self {
+            Self::Http(_) | Self::Exhausted { .. } => true,
+            Self::Api {
+                status: Some(status),
+                ..
+            } => reqwest::StatusCode::from_u16(*status)
+                .is_ok_and(dd_common::http::is_transient_status),
+            Self::Api { status: None, .. }
+            | Self::Json(_)
+            | Self::UnknownSymbol { .. }
+            | Self::Date(_)
+            | Self::Listing(_)
+            | Self::Unavailable { .. } => false,
+        }
+    }
 }
 
 impl From<StartDateError> for AppError {
@@ -48,6 +86,12 @@ impl From<StartDateError> for AppError {
             StartDateError::Date(message) => Self::Date(message),
             StartDateError::Listing(message) => Self::Data(FailureReport::new(format!(
                 "archive listing is unparseable: {message}"
+            ))),
+            StartDateError::Exhausted { url } => Self::Data(FailureReport::new(format!(
+                "retry window elapsed for {url}"
+            ))),
+            StartDateError::Unavailable { name } => Self::Data(FailureReport::new(format!(
+                "{name} unavailable after repeated failures"
             ))),
         }
     }

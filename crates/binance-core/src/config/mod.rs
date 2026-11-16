@@ -31,6 +31,8 @@ mod validate;
 
 use std::path::{Path, PathBuf};
 
+use dd_common::http::HttpTimeouts;
+
 use crate::dataset::{DownloadJob, Market};
 
 use self::error::ConfigError;
@@ -75,6 +77,7 @@ pub(crate) struct Config {
     output_dir: PathBuf,
     concurrency: usize,
     not_found_pct_threshold: Option<f64>,
+    http: HttpTimeouts,
     jobs: Vec<DownloadJob>,
 }
 
@@ -132,6 +135,12 @@ impl Config {
         self.not_found_pct_threshold
     }
 
+    /// HTTP client timeouts.
+    #[must_use]
+    pub(crate) fn http(&self) -> HttpTimeouts {
+        self.http
+    }
+
     /// Expanded dataset jobs, sorted by `(kind, period, interval)`.
     #[must_use]
     pub(crate) fn jobs(&self) -> &[DownloadJob] {
@@ -179,6 +188,7 @@ pub(crate) fn for_tests(
         output_dir,
         concurrency: 1,
         not_found_pct_threshold: None,
+        http: HttpTimeouts::default(),
         jobs,
     }
 }
@@ -260,6 +270,59 @@ intervals = [\"1m\"]
         assert_eq!(cfg.source_root(), Path::new("data/binance"));
         assert_eq!(cfg.concurrency(), 64);
         assert_eq!(cfg.jobs().len(), 1);
+    }
+
+    #[test]
+    fn http_defaults_leave_the_whole_request_unbounded() {
+        use std::time::Duration;
+
+        let http = parse(BASE).unwrap().http();
+        assert_eq!(http.connect, Duration::from_secs(10));
+        assert_eq!(http.read, Some(Duration::from_secs(60)));
+        assert_eq!(
+            http.request, None,
+            "a fixed whole-request cap would abort large monthly archives"
+        );
+    }
+
+    #[test]
+    fn http_timeouts_are_configurable() {
+        use std::time::Duration;
+
+        let cfg = parse(&format!(
+            "{BASE}\n\
+             [http]\n\
+             connect_timeout_secs = 5\n\
+             read_timeout_secs = 120\n\
+             request_timeout_secs = 900\n"
+        ))
+        .unwrap();
+        let http = cfg.http();
+        assert_eq!(http.connect, Duration::from_secs(5));
+        assert_eq!(http.read, Some(Duration::from_secs(120)));
+        assert_eq!(http.request, Some(Duration::from_mins(15)));
+    }
+
+    #[test]
+    fn a_zero_read_or_request_timeout_disables_the_cap() {
+        let cfg = parse(&format!(
+            "{BASE}\n[http]\nread_timeout_secs = 0\nrequest_timeout_secs = 0\n"
+        ))
+        .unwrap();
+        assert_eq!(cfg.http().read, None);
+        assert_eq!(cfg.http().request, None);
+    }
+
+    #[test]
+    fn a_zero_connect_timeout_is_rejected() {
+        let err = parse(&format!("{BASE}\n[http]\nconnect_timeout_secs = 0\n")).unwrap_err();
+        assert!(err.to_string().contains("connect_timeout_secs"), "{err}");
+    }
+
+    #[test]
+    fn an_unknown_http_key_is_rejected() {
+        let err = parse(&format!("{BASE}\n[http]\ntimeout = 5\n")).unwrap_err();
+        assert!(err.to_string().contains("timeout"), "{err}");
     }
 
     #[test]

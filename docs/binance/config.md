@@ -29,6 +29,11 @@ symbol = ["BTCUSDT"]  # 必填：非空，字符集 [A-Za-z0-9_]；运行时转�
 # output_dir = "path/to/data" # 可选：共享数据根；Binance 追加 binance/data/；缺省 "data"
 # concurrency = 64 # 可选：0 < c ≤ 1024；单个 pair 内最大并发
 # not_found_pct_threshold = 50.0 # 可选：0 < t ≤ 100；404 占比达到 t 判失败
+#
+# [http] # 可选：共享 HTTP client 超时，单位秒
+# connect_timeout_secs = 10 # 1..=600
+# read_timeout_secs = 60    # 0 关闭；上限 86400
+# request_timeout_secs = 0  # 0 关闭（默认）；上限 86400
 
 [[dataset]]
 type = "klines"          # 必填：11 种之一
@@ -46,6 +51,8 @@ intervals = ["1m"]       # K 线类必填；非 K 线类不得出现
 4. 重复展开出的同一个 `(type, period, interval)` job 直接报错。
 5. `start > end` 直接报错；`concurrency`、`not_found_pct_threshold` 越界直接报错。
 6. `indexPriceKlines` 落到相同指数路径的重复配置直接报错。
+7. `http.connect_timeout_secs` 必须在 `1..=600`；`http.read_timeout_secs` 与
+   `http.request_timeout_secs` 不得超过 `86400`，置 `0` 表示关闭对应超时。
 
 ## 模块五：日期与月档
 
@@ -53,7 +60,16 @@ intervals = ["1m"]       # K 线类必填；非 K 线类不得出现
 2. `start` 缺省时逐 job 解析归档首日，见[可靠性](./reliability.md)。
 3. 月档只请求完整月份；`start` 落在月中时从该月整月开始。
 
-## 模块六：运行
+## 模块六：HTTP 超时
+
+1. `connect_timeout_secs` 限制 TCP/TLS 握手，默认 10 秒，不能关闭。
+2. `read_timeout_secs` 是单次读的空闲上限，默认 60 秒；连接停滞会触发重试，而不是无限挂起。
+3. `request_timeout_secs` 是整个请求（含响应体）的硬上限，默认 `0`（不限制）。
+   月度归档可能有数 GB，固定总时长会误杀合法的大文件下载。
+4. 起始日查询不继承整请求上限，另有 30 秒查询窗口与 20 秒单请求上限，见[可靠性](./reliability.md)。
+5. 超时值只影响网络请求，不改变重试窗口与 `Retry-After` 规则。
+
+## 模块七：运行
 
 1. 复制示例配置。
 2. 修改字段。

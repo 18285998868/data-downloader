@@ -9,6 +9,9 @@
 5. `indexPriceKlines` 例外：直接用归档首日，再与 `config.start` 取较晚者，因为指数可能早于合约上市。
 6. 每个 job 保留自己的首日；不同数据集/周期可以有不同的归档起点。
 7. 缓存 key 含 `market + job + symbol`，跨市场不互相污染；TTL 30 天；空清单不缓存。
+8. 单次查询预算 30 秒，单请求 20 秒；连续 2 次源级失败后本轮熔断，后续查询不再触网，
+   直接按降级规则处理，任意一次成功即复位。
+9. 只有网络级失败计入熔断；未知 symbol、JSON/日期/清单解析错误和单条内容错误只影响该次查询。
 
 ```text
 https://s3-ap-northeast-1.amazonaws.com/data.binance.vision?delimiter=/&max-keys=1&prefix=data/futures/um/daily/klines/BTCUSDT/1m/
@@ -49,12 +52,15 @@ not_found_pct_threshold = 50.0
 
 1. 可重试：连接错误、5xx、408、429、sha256 不符、zip 校验失败、截断响应。
 2. 不重试：404、其余 4xx、未知币种、认证/参数错误、`.CHECKSUM` 格式错误。
-3. 429/503 的 `Retry-After` 优先于指数退避；总重试窗口 120 秒。
+3. 429/503 的 `Retry-After` 优先于指数退避；默认退避带抖动，避免并发下载同时重试；总重试窗口 120 秒。
 4. 先取 `<url>.CHECKSUM`（30 秒超时），再流式下载归档并同步计算 sha256；
    摘要与 sidecar 一致才进入落盘校验。校验和默认开启，`--no-checksum` 可关闭。
-5. 先写 `{dest}.{pid}.tmp`，校验 sha256、魔数与 `Content-Length`，`fsync` 后 `rename` 原子替换
+5. 传输中断时保留下载中的临时文件，下次尝试用 `Range` 续传：仅接受 `206` 且 `Content-Range`
+   起点与本地已收字节一致、总长未变的响应；服务器忽略范围（`200`）、返回 `416` 或头部不符时
+   从零重下。sha256 状态跨尝试保留，续传完成后仍按整文件摘要校验。
+6. 先写 `{dest}.{pid}.tmp`，校验 sha256、魔数与 `Content-Length`，`fsync` 后 `rename` 原子替换
    （`dd_common::transfer::TempFile`）。
-6. 崩溃残留的 `.tmp` 在下次扫描时按 mtime 超过 5 分钟回收。
+7. 崩溃残留的 `.tmp` 在下次扫描时按 mtime 超过 5 分钟回收。
 
 ## 模块六：系统性故障
 
@@ -72,11 +78,13 @@ not_found_pct_threshold = 50.0
 | 月档未发布完整 | 只请求完整月份 |
 | 本地已有文件 | 扫描一次并剔除；重复执行安全 |
 | 服务端返回 HTML / 截断 | 校验 zip 魔数与 `Content-Length`，不符重试 |
+| 传输中断 | 自动 `Range` 续传，校验 `Content-Range`，摘要跨尝试续算 |
 | 传输中位翻转 / CDN 旧对象 | `.CHECKSUM` sha256 流式校验，不符重试且不落盘 |
 | zip 结构损坏 | `--verify` 校验中央目录；旧文件用 `binance-data-verify` |
 | 全部 404 | 下载量为 0 即判失败，不会静默成功 |
 | 系统性故障 | 连续 5 个 pair 失败即熔断，重跑续传 |
-| 慢速滴水响应 | 整体请求超时 300s |
+| 连接停滞 | 读超时 60s（可配）；整请求默认不设上限，避免误杀大文件 |
+| 起始日源故障 | 连续 2 次源级失败后本轮熔断，其余 symbol 快速降级 |
 | 并发超过 fd 上限 | 按 `RLIMIT_NOFILE` 收紧并发 |
 | 崩溃残留 `.tmp` | 下次扫描按 mtime 超过 5 分钟回收 |
 | 落盘中断 | 临时文件 + `fsync` + `rename` 原子替换 |

@@ -34,7 +34,8 @@ cargo test -p binance-core config
 
 1. `source_root = {output_dir}/binance`；`dd_common::lock::RunLock::acquire(source_root, "binance")` 在 `{source_root}/.cache/binance.lock` 上取 OS 独占锁（flock / `LockFileEx`）；阻塞 I/O 走 `spawn_blocking`，已有实例运行时立即失败并报出持有者 PID。
 2. `Cache::new(source_root)` 把缓存根设为 `{source_root}/.cache`，按域懒加载 JSON 文档。
-3. `dd_common::http::build_client` 建共享 HTTP client：连接超时 10s、读超时 60s、整请求超时 300s、连接池空闲 30s。
+3. `dd_common::http::build_client` 建共享 HTTP client：连接超时 10s、读超时 60s、连接池空闲 30s；
+   整请求默认不设上限，避免大文件被固定预算误杀。[`[http]`](./config.md) 可覆盖这三项超时。
 4. `dd_common::scan::scan_local_files` 遍历 `source_root`：
    - 每 16K 条目分批，避免把整棵树读进内存；
    - 为已存在的 `.zip` 记录相对路径的 128 位哈希；
@@ -51,15 +52,18 @@ ls -la ../data/binance-smoke/binance/.cache
 1. 每个 symbol 以最多 8 个并发执行两条独立请求，`tokio::join!` 保证互不阻塞：
    - 市场 API：`klines?symbol=...&interval=1m&limit=1&startTime=0`，取首根 1m K 线日期；缓存域 `start_date`，键 `{market}:{symbol}`；
    - 归档清单：对每个 job 请求 S3 `max-keys=1`，取该前缀下最早的 key；缓存域 `archive_start`。
-2. 两个缓存 TTL 均为 30 天；损坏条目按 miss 处理并重新获取。
-3. 按 job 合并两个来源：
+2. 单次查询总预算 30 秒，单请求上限 20 秒；超时按源级失败计入重试窗口。
+3. 两个缓存 TTL 均为 30 天；损坏条目按 miss 处理并重新获取。
+4. 按 job 合并两个来源：
    - 普通数据集取 `max(api_date, archive_date)`；
    - `indexPriceKlines` 优先归档日期（指数可能早于合约）。
-4. 实际起点为 `max(config.start, symbol_start)`；未配置 `config.start` 时直接使用 symbol 起点。
-5. 失败降级：
+5. 实际起点为 `max(config.start, symbol_start)`；未配置 `config.start` 时直接使用 symbol 起点。
+6. 失败降级：
    - API 返回 `-1121` 未知 symbol：致命，计入失败；
    - 其他 API 错误：归档清单覆盖全部 job 则继续；否则有 `config.start` 时把缺失 job 标记为 degraded 并从该日续跑；两者都没有则跳过该 symbol 并计入失败。
-6. 收到信号会停止新的查询，并丢弃在途请求。
+7. 每个来源各有一个本轮熔断器：连续 2 次源级失败后，后续查询不再发网络请求，直接走降级；
+   任意一次成功即复位。未知 symbol、JSON/日期/清单解析错误和单条内容错误不计入熔断。
+8. 收到信号会停止新的查询，并丢弃在途请求。
 
 ```bash
 jq . ../data/binance-smoke/binance/.cache/start_date.json
@@ -83,12 +87,15 @@ jq . ../data/binance-smoke/binance/.cache/archive_start.json
    - 先取 `<url>.CHECKSUM` 并解析 sha256；sidecar 缺失按该文件 404 处理，格式错误永久失败；
    - 用 `dd_common::transfer::TempFile` 写入 `{dest}.{pid}.tmp`，失败或取消在 drop 时删除；
    - 流式写入时同步计算 sha256，与 sidecar 不一致则重试，绝不落盘；
-   - 在 120s 重试窗口内重试瞬时错误（`dd_common::retry`），并遵守 `Retry-After`；404 永久失败且不重试；
+   - 在 120s 重试窗口内重试瞬时错误（`dd_common::retry`），并遵守 `Retry-After`；默认退避带抖动；404 永久失败且不重试；
+   - 传输中断后保留下载中的临时文件，下次尝试用 `Range: bytes={已收字节}-` 续传；
+     仅当响应为 `206` 且 `Content-Range` 起点、总长与本地一致才追加，`200` / `416` / 头部不符则从零重下；
+     sha256 状态跨尝试保留，续传完成后仍校验整文件摘要；
    - 校验 zip magic 与 `Content-Length`；`--verify` 额外打开 zip 中央目录；
    - `commit` 先 `sync_all`，再原子 `rename` 到目标路径，然后 fsync 父目录。
 7. 404 计入 `not_found`，不算失败；但整批没有任何成功、且所有已完成请求都是 404 时判失败。
 8. 取消计入 `cancelled`，且不重置熔断计数。
-8. 连续 5 个 pair 失败触发熔断，提前结束批处理并提示重跑续传。
+9. 连续 5 个 pair 失败触发熔断，提前结束批处理并提示重跑续传。
 
 ```bash
 find ../data/binance-smoke -name '*.zip' | head

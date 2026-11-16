@@ -1,4 +1,8 @@
-//! Single-file download: retry policy, content validation and atomic landing.
+//! Single-file download: retry policy, content validation, resume and atomic
+//! landing.
+
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use dd_common::http::is_transient_status;
 use dd_common::retry::{
@@ -7,11 +11,34 @@ use dd_common::retry::{
 use dd_common::transfer::{TempFile, TransferError};
 
 use super::DownloadChecks;
-use super::checksum;
+use super::checksum::{self, Checksum, Hasher};
 use super::validate;
 use crate::cancel::CancelToken;
 use crate::download::DownloadError;
 use crate::download::tasks::DownloadTask;
+
+/// A body that was interrupted and can be continued with a `Range` request.
+///
+/// Kept across retry attempts so a flaky connection does not discard a
+/// multi-gigabyte download. Dropping it removes the scratch file, so a
+/// permanent failure or a cancellation still leaves nothing behind.
+struct PartialDownload {
+    /// Scratch file holding the bytes received so far.
+    temp: TempFile,
+    /// Total representation size, from `Content-Length` or `Content-Range`.
+    total: Option<u64>,
+    /// Sidecar digest the finished body must match.
+    expected: Option<Checksum>,
+    /// Digest state for the bytes already in `temp`.
+    hasher: Option<Hasher>,
+}
+
+impl PartialDownload {
+    /// Bytes already received and hashed.
+    fn offset(&self) -> u64 {
+        self.temp.written()
+    }
+}
 
 /// Download a zip file with retry, streaming directly to disk.
 ///
@@ -21,14 +48,21 @@ use crate::download::tasks::DownloadTask;
 /// [`dd_common::scan::scan_local_files`] pass reclaims after the liveness
 /// window.
 ///
-/// When `checks.sha256` is set, the `.CHECKSUM` sidecar is fetched first and
-/// the body's SHA-256 is computed while it streams; a mismatch is retried and
-/// never lands. When `checks.zip` is set, the finished file is additionally
-/// opened as a zip archive and checked to hold at least one entry; a corrupt
-/// archive is retried like any other transient failure.
+/// A body interrupted mid-stream is not discarded: the next attempt asks for
+/// the remaining bytes with `Range` and appends them after validating the
+/// response's `Content-Range`. A server that ignores the range (`200`) or
+/// answers `416` makes the attempt restart from zero, so a resumed file is
+/// never silently assembled from mismatched responses.
+///
+/// When `checks.sha256` is set, the `.CHECKSUM` sidecar is fetched once and
+/// the body's SHA-256 is computed while it streams, including across resumed
+/// attempts; a mismatch is retried from zero and never lands. When `checks.zip`
+/// is set, the finished file is additionally opened as a zip archive and checked
+/// to hold at least one entry; a corrupt archive is retried like any other
+/// transient failure.
 ///
 /// Returns [`DownloadError::Cancelled`] as soon as `cancel` fires, which
-/// abandons the in-flight request without landing a partial destination file.
+/// abandons the in-flight request and removes the partial file.
 ///
 /// # Errors
 ///
@@ -69,160 +103,364 @@ async fn download_to_file_with_backoff(
     cancel: &CancelToken,
     checks: DownloadChecks,
 ) -> Result<(), DownloadError> {
-    let deadline = std::time::Instant::now() + window;
+    let deadline = Instant::now() + window;
+    // The partial body survives attempts; `take` and the attempt's return
+    // value keep the scratch file owned by exactly one attempt at a time.
+    let state: Arc<Mutex<Option<PartialDownload>>> = Arc::new(Mutex::new(None));
     let op = || {
+        let state = Arc::clone(&state);
         let c = client.clone();
-        let u = task.url.clone();
-        let dest = task.dest.clone();
+        let t = task.clone();
         async move {
-            // Do not start another attempt after the retry window. The shared
-            // retry loop caps every backon/Retry-After delay at the same
-            // deadline; this check also covers a retry that became ready just
-            // at the cutoff. An already in-flight request is bounded by the
-            // client's 300-second whole-request timeout instead.
-            if std::time::Instant::now() >= deadline {
-                return Err(RetryError::Permanent(DownloadError::Failed {
-                    url: u,
-                    reason: "retry window elapsed".into(),
-                }));
+            let partial = state.lock().unwrap_or_else(PoisonError::into_inner).take();
+            let (result, keep) = attempt(&c, &t, checks, partial, deadline).await;
+            if let Some(partial) = keep {
+                *state.lock().unwrap_or_else(PoisonError::into_inner) = Some(partial);
             }
-
-            // Fetch the sidecar before the archive: a checksum failure means
-            // there is nothing worth downloading, and the body can then be
-            // hashed as it streams instead of being read a second time.
-            let expected = if checks.sha256 {
-                let Some(file) = dest.file_name().and_then(|name| name.to_str()) else {
-                    return Err(RetryError::Permanent(DownloadError::Failed {
-                        url: u,
-                        reason: "destination has no file name".into(),
-                    }));
-                };
-                Some(checksum::fetch(&c, &u, file).await?)
-            } else {
-                None
-            };
-            let mut hasher = expected.as_ref().map(|_| checksum::Hasher::new());
-
-            let mut resp = match c.get(&u).send().await {
-                Ok(r) => r,
-                Err(e) => {
-                    return Err(RetryError::Transient {
-                        err: DownloadError::from(e),
-                        retry_after: None,
-                    });
-                }
-            };
-            let status = resp.status();
-            if status != reqwest::StatusCode::OK {
-                // Only a full `200 OK` is a complete archive. In particular,
-                // accepting every 2xx would let an unexpected `206 Partial
-                // Content` land a truncated file with a valid zip magic.
-                return if status == reqwest::StatusCode::NOT_FOUND {
-                    Err(RetryError::Permanent(DownloadError::NotFound { url: u }))
-                } else if is_transient_status(status) {
-                    Err(RetryError::Transient {
-                        err: DownloadError::Failed {
-                            url: u,
-                            reason: format!("HTTP {status}"),
-                        },
-                        retry_after: parse_retry_after(&resp),
-                    })
-                } else {
-                    Err(RetryError::Permanent(DownloadError::Failed {
-                        url: u,
-                        reason: format!("HTTP {status}"),
-                    }))
-                };
-            }
-
-            // Fetch the leading bytes before touching the filesystem: the body
-            // must start with the zip magic, which rejects HTML error pages
-            // served with a 200 status without writing anything to disk.
-            let expected_len = resp.content_length();
-            let head = match validate::read_zip_head(&mut resp, &u).await {
-                Ok(head) => head,
-                Err(e) => {
-                    return Err(RetryError::Transient {
-                        err: e,
-                        retry_after: None,
-                    });
-                }
-            };
-
-            let mut temp = TempFile::create(&dest)
-                .await
-                .map_err(|e| RetryError::Permanent(io_error(e)))?;
-            temp.write(&head)
-                .await
-                .map_err(|e| RetryError::Permanent(io_error(e)))?;
-            if let Some(hasher) = &mut hasher {
-                hasher.update(&head);
-            }
-
-            loop {
-                let chunk = match resp.chunk().await {
-                    Ok(Some(chunk)) => chunk,
-                    Ok(None) => break,
-                    Err(e) => {
-                        return Err(RetryError::Transient {
-                            err: DownloadError::from(e),
-                            retry_after: None,
-                        });
-                    }
-                };
-                temp.write(&chunk)
-                    .await
-                    .map_err(|e| RetryError::Permanent(io_error(e)))?;
-                if let Some(hasher) = &mut hasher {
-                    hasher.update(&chunk);
-                }
-            }
-
-            // The body must match Content-Length when the server provided it.
-            if let Err(e) = validate::check_content_length(temp.written(), expected_len, &u) {
-                return Err(RetryError::Transient {
-                    err: e,
-                    retry_after: None,
-                });
-            }
-
-            // The digest is the strongest check: it covers every byte, not
-            // just the header and the length. A mismatch is retried because a
-            // CDN can serve a stale object while a fresh one propagates.
-            if let (Some(hasher), Some(expected)) = (hasher, expected.as_ref())
-                && let Err(e) = hasher.verify(expected, &u)
-            {
-                return Err(RetryError::Transient {
-                    err: e,
-                    retry_after: None,
-                });
-            }
-
-            // Optional structural check of the finished file. A corrupt
-            // archive is worth another attempt, so it is transient.
-            if let Err(e) = validate::check_archive(temp.path(), &u, checks.zip).await {
-                return Err(RetryError::Transient {
-                    err: e,
-                    retry_after: None,
-                });
-            }
-
-            temp.commit()
-                .await
-                .map_err(|e| RetryError::Permanent(io_error(e)))?;
-
-            Ok(())
+            result
         }
     };
 
     // `biased` gives cancellation priority when both arms are ready, so a
     // Ctrl-C during the last attempt is not swallowed by a success. Dropping
-    // the retry future abandons the in-flight request; the attempt's
-    // `TempFile` then removes its partial file as it drops.
+    // the retry future abandons the in-flight request and removes the partial
+    // file, whether it was held by the attempt or parked in `state`.
     tokio::select! {
         biased;
         () = cancel.cancelled() => Err(DownloadError::Cancelled),
         res = Retry::with_deadline(policy, deadline).run(op) => res,
+    }
+}
+
+/// One download attempt.
+///
+/// Returns the outcome and, when the attempt failed transiently, the partial
+/// body to keep. `None` means the scratch file (if any) must be discarded.
+async fn attempt(
+    client: &reqwest::Client,
+    task: &DownloadTask,
+    checks: DownloadChecks,
+    mut partial: Option<PartialDownload>,
+    deadline: Instant,
+) -> (
+    Result<(), RetryError<DownloadError>>,
+    Option<PartialDownload>,
+) {
+    let url = task.url.clone();
+    // Do not start another attempt after the retry window. The shared retry
+    // loop caps every backon/Retry-After delay at the same deadline; this
+    // check also covers a retry that became ready just at the cutoff. An
+    // already in-flight body is bounded by the read timeout, not by a fixed
+    // whole-request budget: a large archive may legitimately take minutes.
+    if Instant::now() >= deadline {
+        return (
+            Err(RetryError::Permanent(DownloadError::Failed {
+                url,
+                reason: "retry window elapsed".into(),
+            })),
+            None,
+        );
+    }
+
+    let mut offset = partial.as_ref().map_or(0, PartialDownload::offset);
+
+    // The sidecar is fetched once per file, before the first body request. A
+    // resumed attempt already carries the parsed digest, so it is not
+    // refetched on every retry.
+    let mut expected = partial.as_ref().and_then(|p| p.expected.clone());
+    if partial.is_none() && checks.sha256 {
+        let Some(file) = task.dest.file_name().and_then(std::ffi::OsStr::to_str) else {
+            return (
+                Err(RetryError::Permanent(DownloadError::Failed {
+                    url,
+                    reason: "destination has no file name".into(),
+                })),
+                None,
+            );
+        };
+        match checksum::fetch(client, &url, file).await {
+            Ok(found) => expected = Some(found),
+            Err(error) => return (Err(error), None),
+        }
+    }
+
+    let mut request = client.get(&url);
+    if offset > 0 {
+        request = request.header(reqwest::header::RANGE, format!("bytes={offset}-"));
+    }
+    let mut resp = match request.send().await {
+        Ok(resp) => resp,
+        Err(error) => {
+            return (
+                Err(RetryError::Transient {
+                    err: DownloadError::from(error),
+                    retry_after: None,
+                }),
+                partial,
+            );
+        }
+    };
+    let status = resp.status();
+
+    // A `200` to a Range request means the server ignored the header.
+    // Appending a full body to a partial file would corrupt the archive, so
+    // this attempt starts over from zero instead.
+    if offset > 0 && status == reqwest::StatusCode::OK {
+        tracing::debug!(url = %url, "server ignored the range request; restarting from zero");
+        partial = None;
+        offset = 0;
+    }
+
+    let resuming = partial.is_some();
+    if resuming {
+        // Only `206` with a matching, complete `Content-Range` proves the body
+        // continues this file. Anything else either restarts or fails.
+        match status {
+            reqwest::StatusCode::PARTIAL_CONTENT => {
+                let header = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|value| value.to_str().ok());
+                match validate::parse_content_range(header) {
+                    Ok(range) if range.start == offset => {
+                        let Some(total) = range.total else {
+                            return (
+                                Err(fail_transient(
+                                    &url,
+                                    "206 response without a complete Content-Range",
+                                )),
+                                None,
+                            );
+                        };
+                        if let Some(known) = partial.as_ref().and_then(|p| p.total)
+                            && known != total
+                        {
+                            return (
+                                Err(fail_transient(
+                                    &url,
+                                    format!(
+                                        "the archive changed size while resuming: \
+                                         {known} -> {total} bytes"
+                                    ),
+                                )),
+                                None,
+                            );
+                        }
+                        if let Some(partial) = partial.as_mut() {
+                            partial.total = Some(total);
+                        }
+                    }
+                    Ok(range) => {
+                        return (
+                            Err(fail_transient(
+                                &url,
+                                format!(
+                                    "server resumed at byte {} instead of {offset}",
+                                    range.start
+                                ),
+                            )),
+                            None,
+                        );
+                    }
+                    Err(reason) => return (Err(fail_transient(&url, reason)), None),
+                }
+            }
+            reqwest::StatusCode::RANGE_NOT_SATISFIABLE => {
+                // The object shrank, or the partial predates a changed
+                // object: start over from zero.
+                return (
+                    Err(fail_transient(
+                        &url,
+                        "range not satisfiable; restarting from zero",
+                    )),
+                    None,
+                );
+            }
+            reqwest::StatusCode::NOT_FOUND => {
+                return (
+                    Err(RetryError::Permanent(DownloadError::NotFound { url })),
+                    None,
+                );
+            }
+            other if is_transient_status(other) => {
+                return (
+                    Err(RetryError::Transient {
+                        err: DownloadError::Failed {
+                            url,
+                            reason: format!("HTTP {other}"),
+                        },
+                        retry_after: parse_retry_after(&resp),
+                    }),
+                    partial,
+                );
+            }
+            other => {
+                return (
+                    Err(RetryError::Permanent(DownloadError::Failed {
+                        url,
+                        reason: format!("HTTP {other}"),
+                    })),
+                    None,
+                );
+            }
+        }
+    } else if status != reqwest::StatusCode::OK {
+        return (
+            Err(classify_status(status, &url, parse_retry_after(&resp))),
+            None,
+        );
+    }
+
+    // For a fresh body the declared total is the body length; for a resumed
+    // one it came from `Content-Range`.
+    let expected_len = if resuming {
+        partial.as_ref().and_then(|p| p.total)
+    } else {
+        resp.content_length()
+    };
+
+    let mut partial = if let Some(partial) = partial.take() {
+        partial
+    } else {
+        // Read the leading bytes before touching the filesystem: the body
+        // must start with the zip magic, which rejects HTML error pages
+        // served with a 200 status without writing anything to disk.
+        let head = match validate::read_zip_head(&mut resp, &url).await {
+            Ok(head) => head,
+            Err(error) => {
+                return (
+                    Err(RetryError::Transient {
+                        err: error,
+                        retry_after: None,
+                    }),
+                    None,
+                );
+            }
+        };
+        let temp = match TempFile::create(&task.dest).await {
+            Ok(temp) => temp,
+            Err(error) => return (Err(RetryError::Permanent(io_error(error))), None),
+        };
+        let mut partial = PartialDownload {
+            temp,
+            total: expected_len,
+            hasher: expected.as_ref().map(|_| Hasher::new()),
+            expected,
+        };
+        if let Err(error) = partial.temp.write(&head).await {
+            return (Err(RetryError::Permanent(io_error(error))), None);
+        }
+        if let Some(hasher) = &mut partial.hasher {
+            hasher.update(&head);
+        }
+        partial
+    };
+
+    loop {
+        let chunk = match resp.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(error) => {
+                return (
+                    Err(RetryError::Transient {
+                        err: DownloadError::from(error),
+                        retry_after: None,
+                    }),
+                    Some(partial),
+                );
+            }
+        };
+        if let Err(error) = partial.temp.write(&chunk).await {
+            return (Err(RetryError::Permanent(io_error(error))), None);
+        }
+        if let Some(hasher) = &mut partial.hasher {
+            hasher.update(&chunk);
+        }
+    }
+
+    // The body must match Content-Length / Content-Range when the server
+    // provided one. A short body is continued; an over-long one is discarded.
+    if let Err(error) = validate::check_content_length(partial.temp.written(), expected_len, &url) {
+        let keep = expected_len.is_some_and(|total| partial.temp.written() < total);
+        return (
+            Err(RetryError::Transient {
+                err: error,
+                retry_after: None,
+            }),
+            keep.then_some(partial),
+        );
+    }
+
+    // The digest is the strongest check: it covers every byte, not just the
+    // header and the length. A mismatch restarts from zero because a resumed
+    // file could still carry a stale prefix.
+    if let (Some(hasher), Some(expected)) = (partial.hasher.take(), partial.expected.as_ref())
+        && let Err(error) = hasher.verify(expected, &url)
+    {
+        return (
+            Err(RetryError::Transient {
+                err: error,
+                retry_after: None,
+            }),
+            None,
+        );
+    }
+
+    // Optional structural check of the finished file. A corrupt archive is
+    // worth a fresh attempt, but resuming it would keep the corrupt prefix.
+    if let Err(error) = validate::check_archive(partial.temp.path(), &url, checks.zip).await {
+        return (
+            Err(RetryError::Transient {
+                err: error,
+                retry_after: None,
+            }),
+            None,
+        );
+    }
+
+    if let Err(error) = partial.temp.commit().await {
+        return (Err(RetryError::Permanent(io_error(error))), None);
+    }
+    (Ok(()), None)
+}
+
+/// Classify a non-success response.
+///
+/// A 404 is a permanent "not published"; 408, 429 and 5xx are transient;
+/// every other status is a permanent failure for an idempotent GET.
+fn classify_status(
+    status: reqwest::StatusCode,
+    url: &str,
+    retry_after: Option<std::time::Duration>,
+) -> RetryError<DownloadError> {
+    if status == reqwest::StatusCode::NOT_FOUND {
+        RetryError::Permanent(DownloadError::NotFound {
+            url: url.to_owned(),
+        })
+    } else if is_transient_status(status) {
+        RetryError::Transient {
+            err: DownloadError::Failed {
+                url: url.to_owned(),
+                reason: format!("HTTP {status}"),
+            },
+            retry_after,
+        }
+    } else {
+        RetryError::Permanent(DownloadError::Failed {
+            url: url.to_owned(),
+            reason: format!("HTTP {status}"),
+        })
+    }
+}
+
+/// A transient content failure with no server hint.
+fn fail_transient(url: &str, reason: impl Into<String>) -> RetryError<DownloadError> {
+    RetryError::Transient {
+        err: DownloadError::Failed {
+            url: url.to_owned(),
+            reason: reason.into(),
+        },
+        retry_after: None,
     }
 }
 
@@ -1109,5 +1347,410 @@ mod tests {
         )
         .await;
         assert!(matches!(result, Err(DownloadError::Failed { .. })));
+    }
+
+    // — resume —
+
+    use std::sync::{Arc, Mutex};
+
+    /// What the scripted server should do for one archive request.
+    #[derive(Debug, Clone, Copy)]
+    enum Action {
+        /// `200` with the full body, closed after `cut` bytes.
+        Truncate(usize),
+        /// Honest `206` for the requested range.
+        Resume,
+        /// `206` whose `Content-Range` claims the range starts at zero.
+        WrongStart,
+        /// `200` with the full body, ignoring the `Range` header.
+        IgnoreRange,
+        /// `500`.
+        ServerError,
+        /// `416`.
+        RangeNotSatisfiable,
+        /// `404`.
+        NotFound,
+    }
+
+    /// One request the scripted server saw.
+    #[derive(Debug, Clone)]
+    struct Seen {
+        path: String,
+        range: Option<String>,
+    }
+
+    /// A body long enough that a cut leaves a meaningful remainder.
+    fn resumable_body() -> Vec<u8> {
+        let mut body = ZIP_BODY.to_vec();
+        body.extend((0..1024u32).map(|i| (i % 251) as u8));
+        body
+    }
+
+    /// Retry immediately: resume tests care about the request sequence, not
+    /// the backoff schedule.
+    fn fast_policy() -> RetryPolicy {
+        RetryPolicy::new()
+            .with_min_delay(std::time::Duration::ZERO)
+            .with_max_delay(std::time::Duration::ZERO)
+            .with_total_delay(Some(std::time::Duration::from_secs(5)))
+            .without_max_times()
+    }
+
+    /// A task pointing at the raw test server.
+    fn task_at(base: &str, dir: &std::path::Path) -> DownloadTask {
+        DownloadTask {
+            url: format!("{base}/{ZIP_NAME}"),
+            dest: dir.join(ZIP_NAME),
+            pair: "BTCUSDT".into(),
+            job: m1_job(),
+        }
+    }
+
+    async fn respond(sock: &mut tokio::net::TcpStream, status: &str, headers: &str, body: &[u8]) {
+        use tokio::io::AsyncWriteExt as _;
+
+        let head = format!("HTTP/1.1 {status}\r\n{headers}Connection: close\r\n\r\n");
+        sock.write_all(head.as_bytes()).await.unwrap();
+        sock.write_all(body).await.unwrap();
+        sock.flush().await.unwrap();
+    }
+
+    /// Serve `body` one scripted `Action` per archive request, recording the
+    /// path and `Range` header of every request.
+    ///
+    /// A `*.CHECKSUM` request is answered from `sidecar` and does not consume
+    /// an action, mirroring the real sidecar-then-archive order.
+    async fn serve_resume(
+        body: Vec<u8>,
+        actions: Vec<Action>,
+        sidecar: Option<String>,
+    ) -> (String, Arc<Mutex<Vec<Seen>>>) {
+        use tokio::io::AsyncReadExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let mut actions = actions.into_iter();
+            let mut remaining = actions.len();
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let head = String::from_utf8_lossy(&buf);
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or_default()
+                    .to_owned();
+                let lower = head.to_ascii_lowercase();
+                let range = lower
+                    .lines()
+                    .find_map(|line| line.strip_prefix("range:"))
+                    .map(|value| value.trim().to_owned());
+                log.lock().unwrap().push(Seen {
+                    path: path.clone(),
+                    range: range.clone(),
+                });
+
+                if path.ends_with(".CHECKSUM") {
+                    let text = sidecar.clone().unwrap_or_default();
+                    let headers = format!("Content-Length: {}\r\n", text.len());
+                    respond(&mut sock, "200 OK", &headers, text.as_bytes()).await;
+                    continue;
+                }
+
+                let action = actions.next().expect("the loop checked the length");
+                remaining -= 1;
+                let total = body.len();
+                match action {
+                    Action::Truncate(cut) => {
+                        let headers = format!("Content-Length: {total}\r\n");
+                        respond(&mut sock, "200 OK", &headers, &body[..cut]).await;
+                    }
+                    Action::IgnoreRange => {
+                        let headers = format!("Content-Length: {total}\r\n");
+                        respond(&mut sock, "200 OK", &headers, &body).await;
+                    }
+                    Action::ServerError => {
+                        respond(&mut sock, "500 Internal Server Error", "", b"").await;
+                    }
+                    Action::RangeNotSatisfiable => {
+                        respond(&mut sock, "416 Range Not Satisfiable", "", b"").await;
+                    }
+                    Action::NotFound => {
+                        respond(&mut sock, "404 Not Found", "", b"").await;
+                    }
+                    Action::Resume | Action::WrongStart => {
+                        let start = range
+                            .as_deref()
+                            .and_then(|value| value.strip_prefix("bytes="))
+                            .and_then(|value| value.strip_suffix('-'))
+                            .and_then(|value| value.parse::<usize>().ok())
+                            .expect("the resume action must receive a Range header");
+                        assert!(start < total, "the server cannot resume at the end");
+                        let reported = if matches!(action, Action::WrongStart) {
+                            0
+                        } else {
+                            start
+                        };
+                        let headers = format!(
+                            "Content-Range: bytes {reported}-{}/{total}\r\nContent-Length: {}\r\n",
+                            total - 1,
+                            total - start,
+                        );
+                        respond(&mut sock, "206 Partial Content", &headers, &body[start..]).await;
+                    }
+                }
+                if remaining == 0 {
+                    break;
+                }
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_body_resumes_with_a_range_request() {
+        let body = resumable_body();
+        let (base, seen) = serve_resume(
+            body.clone(),
+            vec![Action::Truncate(64), Action::Resume],
+            None,
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let client = reqwest::Client::new();
+        let cancel = CancelToken::new();
+        let task = task_at(&base, dir.path());
+
+        download_to_file_with_backoff(
+            &client,
+            &task,
+            fast_policy(),
+            RETRY_WINDOW,
+            &cancel,
+            NO_CHECKS,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(std::fs::read(&task.dest).unwrap(), body);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].range, None);
+        assert_eq!(
+            seen[1].range.as_deref(),
+            Some("bytes=64-"),
+            "the second attempt must ask for the remaining bytes",
+        );
+        assert!(!dd_common::transfer::temp_path_for(&task.dest).exists());
+    }
+
+    #[tokio::test]
+    async fn a_server_that_ignores_the_range_restarts_from_zero() {
+        let body = resumable_body();
+        let (base, seen) = serve_resume(
+            body.clone(),
+            vec![Action::Truncate(64), Action::IgnoreRange],
+            None,
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let client = reqwest::Client::new();
+        let cancel = CancelToken::new();
+        let task = task_at(&base, dir.path());
+
+        download_to_file_with_backoff(
+            &client,
+            &task,
+            fast_policy(),
+            RETRY_WINDOW,
+            &cancel,
+            NO_CHECKS,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read(&task.dest).unwrap(),
+            body,
+            "a full 200 must replace the partial file, not append to it",
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_mismatched_content_range_restarts_from_zero() {
+        let body = resumable_body();
+        let (base, seen) = serve_resume(
+            body.clone(),
+            vec![
+                Action::Truncate(64),
+                Action::WrongStart,
+                Action::IgnoreRange,
+            ],
+            None,
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let client = reqwest::Client::new();
+        let cancel = CancelToken::new();
+        let task = task_at(&base, dir.path());
+
+        download_to_file_with_backoff(
+            &client,
+            &task,
+            fast_policy(),
+            RETRY_WINDOW,
+            &cancel,
+            NO_CHECKS,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(std::fs::read(&task.dest).unwrap(), body);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(
+            seen[2].range, None,
+            "a misaligned range must be discarded and refetched from zero",
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unsatisfiable_range_restarts_from_zero() {
+        let body = resumable_body();
+        let (base, seen) = serve_resume(
+            body.clone(),
+            vec![
+                Action::Truncate(64),
+                Action::RangeNotSatisfiable,
+                Action::IgnoreRange,
+            ],
+            None,
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let client = reqwest::Client::new();
+        let cancel = CancelToken::new();
+        let task = task_at(&base, dir.path());
+
+        download_to_file_with_backoff(
+            &client,
+            &task,
+            fast_policy(),
+            RETRY_WINDOW,
+            &cancel,
+            NO_CHECKS,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(std::fs::read(&task.dest).unwrap(), body);
+        assert_eq!(seen.lock().unwrap()[2].range, None);
+    }
+
+    #[tokio::test]
+    async fn a_transient_error_during_resume_keeps_the_partial() {
+        let body = resumable_body();
+        let (base, seen) = serve_resume(
+            body.clone(),
+            vec![Action::Truncate(64), Action::ServerError, Action::Resume],
+            None,
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let client = reqwest::Client::new();
+        let cancel = CancelToken::new();
+        let task = task_at(&base, dir.path());
+
+        download_to_file_with_backoff(
+            &client,
+            &task,
+            fast_policy(),
+            RETRY_WINDOW,
+            &cancel,
+            NO_CHECKS,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(std::fs::read(&task.dest).unwrap(), body);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[1].range.as_deref(), Some("bytes=64-"));
+        assert_eq!(
+            seen[2].range.as_deref(),
+            Some("bytes=64-"),
+            "a 5xx is not a reason to throw the partial body away",
+        );
+    }
+
+    #[tokio::test]
+    async fn a_404_during_resume_is_not_found_and_cleans_up() {
+        let body = resumable_body();
+        let (base, _seen) =
+            serve_resume(body, vec![Action::Truncate(64), Action::NotFound], None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let client = reqwest::Client::new();
+        let cancel = CancelToken::new();
+        let task = task_at(&base, dir.path());
+
+        let result = download_to_file_with_backoff(
+            &client,
+            &task,
+            fast_policy(),
+            RETRY_WINDOW,
+            &cancel,
+            NO_CHECKS,
+        )
+        .await;
+        assert!(matches!(result, Err(DownloadError::NotFound { .. })));
+        assert!(!task.dest.exists());
+        assert!(!dd_common::transfer::temp_path_for(&task.dest).exists());
+    }
+
+    #[tokio::test]
+    async fn a_resumed_body_still_matches_the_sidecar_digest() {
+        // The sidecar is fetched once; the hasher must carry the digest of
+        // the bytes received before the interruption, not just the remainder.
+        let body = resumable_body();
+        let (base, seen) = serve_resume(
+            body.clone(),
+            vec![Action::Truncate(64), Action::Resume],
+            Some(sidecar(&body, ZIP_NAME)),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let client = reqwest::Client::new();
+        let cancel = CancelToken::new();
+        let task = task_at(&base, dir.path());
+
+        download_to_file_with_backoff(
+            &client,
+            &task,
+            fast_policy(),
+            RETRY_WINDOW,
+            &cancel,
+            CHECKSUM_ONLY,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(std::fs::read(&task.dest).unwrap(), body);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3, "sidecar, truncated body, resumed body");
+        assert!(seen[0].path.ends_with(".CHECKSUM"));
+        assert_eq!(seen[2].range.as_deref(), Some("bytes=64-"));
     }
 }

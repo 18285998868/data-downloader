@@ -21,12 +21,12 @@ use std::collections::HashMap;
 use futures::StreamExt;
 
 use super::StartDateError;
+use super::health::SourceHealth;
+use super::{LOOKUP_REQUEST_TIMEOUT, LOOKUP_RETRY_WINDOW};
 use crate::cache::Cache;
 use crate::dataset::{DownloadJob, Market, Period};
 use dd_common::http::is_transient_status;
-use dd_common::retry::{
-    RETRY_WINDOW, RetryError, default_retry_policy, parse_retry_after, retry_operation,
-};
+use dd_common::retry::{RetryError, default_retry_policy, parse_retry_after, retry_operation};
 
 /// Cache domain of the archive-derived start dates.
 const CACHE_DOMAIN: &str = "archive_start";
@@ -56,9 +56,13 @@ pub(crate) async fn first_archive_date(
     base: &str,
     prefix: &str,
     period: Period,
+    health: &SourceHealth,
 ) -> Result<Option<chrono::NaiveDate>, StartDateError> {
+    if health.is_open() {
+        return Err(health.unavailable());
+    }
     let url = listing_url(base, prefix);
-    let deadline = std::time::Instant::now() + RETRY_WINDOW;
+    let deadline = std::time::Instant::now() + LOOKUP_RETRY_WINDOW;
     let op = || {
         let c = client.clone();
         let u = url.clone();
@@ -67,12 +71,9 @@ pub(crate) async fn first_archive_date(
             // guard also avoids starting an attempt that was queued just before
             // the cutoff.
             if std::time::Instant::now() >= deadline {
-                return Err(RetryError::permanent(StartDateError::Api {
-                    status: None,
-                    message: format!("retry window elapsed for {u}"),
-                }));
+                return Err(RetryError::permanent(StartDateError::Exhausted { url: u }));
             }
-            let resp = match c.get(&u).send().await {
+            let resp = match c.get(&u).timeout(LOOKUP_REQUEST_TIMEOUT).send().await {
                 Ok(r) => r,
                 Err(e) => {
                     return Err(RetryError::transient(StartDateError::from(e), None));
@@ -97,7 +98,18 @@ pub(crate) async fn first_archive_date(
         }
     };
 
-    let body = retry_operation(default_retry_policy(), deadline, op).await?;
+    let body = match retry_operation(default_retry_policy(), deadline, op).await {
+        Ok(body) => {
+            health.record_success();
+            body
+        }
+        Err(error) => {
+            if error.counts_towards_circuit() {
+                health.record_failure();
+            }
+            return Err(error);
+        }
+    };
     parse_first_key_date(&body, period).map_err(StartDateError::Listing)
 }
 
@@ -144,6 +156,7 @@ pub(crate) async fn archive_dates(
     market: Market,
     symbol: &str,
     jobs: &[DownloadJob],
+    health: &SourceHealth,
 ) -> HashMap<DownloadJob, Option<chrono::NaiveDate>> {
     let mut pending = futures::stream::iter(jobs.iter().copied())
         .map(|job| {
@@ -154,7 +167,7 @@ pub(crate) async fn archive_dates(
             async move {
                 (
                     job,
-                    cached_first_archive_date(&c, &cache, &base, market, &sym, job).await,
+                    cached_first_archive_date(&c, &cache, &base, market, &sym, job, health).await,
                 )
             }
         })
@@ -200,6 +213,7 @@ async fn cached_first_archive_date(
     market: Market,
     symbol: &str,
     job: DownloadJob,
+    health: &SourceHealth,
 ) -> ArchiveDate {
     let key = format!("{}:{job}:{symbol}", market.as_path());
     match cache
@@ -230,8 +244,23 @@ async fn cached_first_archive_date(
         ),
     }
 
+    if health.is_open() {
+        // The circuit is shared by every symbol; per-job warnings would only
+        // repeat the one the breaker already logged.
+        tracing::debug!(
+            market = %market,
+            symbol,
+            job = %job,
+            "archive listing is unavailable; using the API-derived start date",
+        );
+        return ArchiveDate {
+            date: None,
+            pending: None,
+        };
+    }
+
     let prefix = format!("{}/", job.relative_dir(market, symbol));
-    match first_archive_date(client, s3_base, &prefix, job.period).await {
+    match first_archive_date(client, s3_base, &prefix, job.period, health).await {
         Ok(Some(date)) => {
             let payload = date.format("%Y-%m-%d").to_string().into_bytes();
             ArchiveDate {
@@ -388,6 +417,7 @@ mod tests {
             &server.uri(),
             "data/futures/um/daily/klines/BTCUSDT/1d/",
             Period::Daily,
+            &SourceHealth::new("test"),
         )
         .await
         .unwrap()
@@ -410,6 +440,7 @@ mod tests {
                 &server.uri(),
                 "data/futures/um/daily/klines/NEWUSDT/1d/",
                 Period::Daily,
+                &SourceHealth::new("test"),
             )
             .await
             .unwrap(),
@@ -431,6 +462,7 @@ mod tests {
             &server.uri(),
             "data/futures/um/daily/klines/BTCUSDT/1d/",
             Period::Daily,
+            &SourceHealth::new("test"),
         )
         .await
         .unwrap_err();
@@ -473,6 +505,7 @@ mod tests {
             &server.uri(),
             "data/futures/um/daily/klines/BTCUSDT/1d/",
             Period::Daily,
+            &SourceHealth::new("test"),
         )
         .await
         .unwrap()
@@ -501,6 +534,7 @@ mod tests {
             Market::Um,
             "BTCUSDT",
             &[job],
+            &SourceHealth::new("test"),
         )
         .await;
         assert_eq!(dates.get(&job).copied().flatten(), Some(date(2019, 12, 31)));

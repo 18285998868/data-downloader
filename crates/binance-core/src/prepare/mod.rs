@@ -4,7 +4,7 @@
 //! directory lock, the cache, the HTTP client, the local file index, the
 //! resolved date window and the cancellation token.
 
-use dd_common::http::{HttpTimeouts, build_client};
+use dd_common::http::build_client;
 use dd_common::lock::{LockError, RunLock};
 use dd_common::scan::{LocalFileSet, ScanPolicy, ScratchPolicy, scan_local_files};
 
@@ -71,7 +71,7 @@ pub(crate) async fn run(
     let cache = Cache::new(&source_root);
     let client = build_client(
         concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
-        HttpTimeouts::default(),
+        cfg.http(),
     )?;
     let local = scan_local_files(
         &source_root,

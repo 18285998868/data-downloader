@@ -6,12 +6,12 @@
 //! them.
 
 use super::StartDateError;
+use super::health::SourceHealth;
+use super::{LOOKUP_REQUEST_TIMEOUT, LOOKUP_RETRY_WINDOW};
 use crate::cache::Cache;
 use crate::dataset::Market;
 use dd_common::http::is_transient_status;
-use dd_common::retry::{
-    RETRY_WINDOW, RetryError, default_retry_policy, parse_retry_after, retry_operation,
-};
+use dd_common::retry::{RetryError, default_retry_policy, parse_retry_after, retry_operation};
 
 const CACHE_DOMAIN: &str = "start_date";
 
@@ -59,13 +59,14 @@ fn parse_cached_date(raw: &[u8]) -> Option<chrono::NaiveDate> {
 /// [`StartDateError::Api`] for other Binance API failures, and [`StartDateError::Date`]
 /// for unparseable timestamps. A corrupt cache entry is treated as a cache
 /// miss (warn + refetch), never an error.
-#[tracing::instrument(skip(client, cache), fields(market = %market, symbol = %symbol))]
+#[tracing::instrument(skip(client, cache, health), fields(market = %market, symbol = %symbol))]
 pub(crate) async fn get_first_kline_date(
     client: &reqwest::Client,
     cache: &Cache,
     market: Market,
     api_base: &str,
     symbol: &str,
+    health: &SourceHealth,
 ) -> Result<chrono::NaiveDate, StartDateError> {
     let key = format!("{}:{symbol}", market.as_path());
     match cache
@@ -90,7 +91,7 @@ pub(crate) async fn get_first_kline_date(
             "cache read failed, treating as miss",
         ),
     }
-    let date = fetch_first_kline(client, api_base, market, symbol).await?;
+    let date = fetch_first_kline(client, api_base, market, symbol, health).await?;
     if let Err(e) = cache
         .write_async(
             CACHE_DOMAIN,
@@ -116,10 +117,27 @@ async fn fetch_first_kline(
     base: &str,
     market: Market,
     symbol: &str,
+    health: &SourceHealth,
 ) -> Result<chrono::NaiveDate, StartDateError> {
+    fetch_first_kline_with_window(client, base, market, symbol, health, LOOKUP_RETRY_WINDOW).await
+}
+
+/// [`fetch_first_kline`] with an injectable retry window, so tests can
+/// exercise exhaustion without waiting the production 30 s.
+async fn fetch_first_kline_with_window(
+    client: &reqwest::Client,
+    base: &str,
+    market: Market,
+    symbol: &str,
+    health: &SourceHealth,
+    window: std::time::Duration,
+) -> Result<chrono::NaiveDate, StartDateError> {
+    if health.is_open() {
+        return Err(health.unavailable());
+    }
     let url = klines_url(base, market, symbol, "1m");
 
-    let deadline = std::time::Instant::now() + RETRY_WINDOW;
+    let deadline = std::time::Instant::now() + window;
     let op = || {
         let c = client.clone();
         let u = url.clone();
@@ -128,14 +146,11 @@ async fn fetch_first_kline(
             // retry loop caps every backon/Retry-After delay at the same
             // deadline; this check also covers a retry that became ready just
             // at the cutoff. An already in-flight request is bounded by the
-            // client's 300-second whole-request timeout instead.
+            // per-request timeout below.
             if std::time::Instant::now() >= deadline {
-                return Err(RetryError::permanent(StartDateError::Api {
-                    status: None,
-                    message: format!("retry window elapsed for {u}"),
-                }));
+                return Err(RetryError::permanent(StartDateError::Exhausted { url: u }));
             }
-            let r = match c.get(&u).send().await {
+            let r = match c.get(&u).timeout(LOOKUP_REQUEST_TIMEOUT).send().await {
                 Ok(r) => r,
                 Err(e) => {
                     return Err(RetryError::transient(StartDateError::from(e), None));
@@ -214,7 +229,13 @@ async fn fetch_first_kline(
         }
     };
 
-    retry_operation(default_retry_policy(), deadline, op).await
+    let result = retry_operation(default_retry_policy(), deadline, op).await;
+    match &result {
+        Ok(_) => health.record_success(),
+        Err(error) if error.counts_towards_circuit() => health.record_failure(),
+        Err(_) => {}
+    }
+    result
 }
 
 /// Whether a non-success response body is Binance's "invalid symbol" envelope.
@@ -287,9 +308,15 @@ mod tests {
             .await;
 
         let client = reqwest::Client::new();
-        let date = fetch_first_kline(&client, &server.uri(), Market::Um, "BTCUSDT")
-            .await
-            .unwrap();
+        let date = fetch_first_kline(
+            &client,
+            &server.uri(),
+            Market::Um,
+            "BTCUSDT",
+            &SourceHealth::new("test"),
+        )
+        .await
+        .unwrap();
         assert_eq!(date, chrono::NaiveDate::from_ymd_opt(2024, 1, 1).unwrap());
     }
 
@@ -305,9 +332,15 @@ mod tests {
             .await;
 
         let client = reqwest::Client::new();
-        let err = fetch_first_kline(&client, &server.uri(), Market::Um, "NOPEUSDT")
-            .await
-            .unwrap_err();
+        let err = fetch_first_kline(
+            &client,
+            &server.uri(),
+            Market::Um,
+            "NOPEUSDT",
+            &SourceHealth::new("test"),
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, StartDateError::UnknownSymbol { .. }));
     }
 
@@ -338,9 +371,15 @@ mod tests {
             .await;
 
         let client = reqwest::Client::new();
-        let date = fetch_first_kline(&client, &server.uri(), Market::Um, "BTCUSDT")
-            .await
-            .unwrap();
+        let date = fetch_first_kline(
+            &client,
+            &server.uri(),
+            Market::Um,
+            "BTCUSDT",
+            &SourceHealth::new("test"),
+        )
+        .await
+        .unwrap();
         assert_eq!(date, chrono::NaiveDate::from_ymd_opt(2024, 1, 1).unwrap());
     }
 
@@ -371,9 +410,15 @@ mod tests {
             .await;
 
         let client = reqwest::Client::new();
-        let date = fetch_first_kline(&client, &server.uri(), Market::Um, "BTCUSDT")
-            .await
-            .unwrap();
+        let date = fetch_first_kline(
+            &client,
+            &server.uri(),
+            Market::Um,
+            "BTCUSDT",
+            &SourceHealth::new("test"),
+        )
+        .await
+        .unwrap();
         assert_eq!(date, chrono::NaiveDate::from_ymd_opt(2024, 1, 1).unwrap());
     }
 
@@ -386,9 +431,15 @@ mod tests {
             .await;
 
         let client = reqwest::Client::new();
-        let err = fetch_first_kline(&client, &server.uri(), Market::Um, "BTCUSDT")
-            .await
-            .unwrap_err();
+        let err = fetch_first_kline(
+            &client,
+            &server.uri(),
+            Market::Um,
+            "BTCUSDT",
+            &SourceHealth::new("test"),
+        )
+        .await
+        .unwrap_err();
         // An unparseable body is neither klines nor an error envelope, so it
         // surfaces through the dedicated Json variant.
         assert!(matches!(err, StartDateError::Json(_)), "got {err:?}");
@@ -433,9 +484,15 @@ mod tests {
             .await;
 
         let client = reqwest::Client::new();
-        let err = fetch_first_kline(&client, &server.uri(), Market::Um, "BTCUSDT")
-            .await
-            .unwrap_err();
+        let err = fetch_first_kline(
+            &client,
+            &server.uri(),
+            Market::Um,
+            "BTCUSDT",
+            &SourceHealth::new("test"),
+        )
+        .await
+        .unwrap_err();
         match err {
             StartDateError::Api { message, .. } => {
                 assert!(message.contains("-2013"), "unexpected message: {message}");
@@ -462,9 +519,15 @@ mod tests {
             .await;
 
         let client = reqwest::Client::new();
-        let err = fetch_first_kline(&client, &server.uri(), Market::Um, "NOPEUSDT")
-            .await
-            .unwrap_err();
+        let err = fetch_first_kline(
+            &client,
+            &server.uri(),
+            Market::Um,
+            "NOPEUSDT",
+            &SourceHealth::new("test"),
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(err, StartDateError::UnknownSymbol { .. }),
             "got {err:?}"
@@ -493,9 +556,15 @@ mod tests {
             .await;
 
         let client = reqwest::Client::new();
-        let err = fetch_first_kline(&client, &server.uri(), Market::Um, "BTCUSDT")
-            .await
-            .unwrap_err();
+        let err = fetch_first_kline(
+            &client,
+            &server.uri(),
+            Market::Um,
+            "BTCUSDT",
+            &SourceHealth::new("test"),
+        )
+        .await
+        .unwrap_err();
         match err {
             StartDateError::Api { message, .. } => assert!(message.contains("no klines")),
             other => panic!("expected Api, got {other:?}"),
@@ -511,9 +580,15 @@ mod tests {
             .await;
 
         let client = reqwest::Client::new();
-        let err = fetch_first_kline(&client, &server.uri(), Market::Um, "BTCUSDT")
-            .await
-            .unwrap_err();
+        let err = fetch_first_kline(
+            &client,
+            &server.uri(),
+            Market::Um,
+            "BTCUSDT",
+            &SourceHealth::new("test"),
+        )
+        .await
+        .unwrap_err();
         match err {
             StartDateError::Api { message, .. } => assert!(message.contains("open time")),
             other => panic!("expected Api, got {other:?}"),
@@ -548,9 +623,15 @@ mod tests {
             .await;
 
         let client = reqwest::Client::new();
-        let date = fetch_first_kline(&client, &server.uri(), Market::Um, "BTCUSDT")
-            .await
-            .unwrap();
+        let date = fetch_first_kline(
+            &client,
+            &server.uri(),
+            Market::Um,
+            "BTCUSDT",
+            &SourceHealth::new("test"),
+        )
+        .await
+        .unwrap();
         assert_eq!(date, chrono::NaiveDate::from_ymd_opt(2024, 1, 1).unwrap());
     }
 
@@ -575,6 +656,7 @@ mod tests {
             Market::Um,
             Market::Um.api_base(),
             "BTCUSDT",
+            &SourceHealth::new("test"),
         )
         .await
         .unwrap();
@@ -593,10 +675,83 @@ mod tests {
             .await;
 
         let client = reqwest::Client::new();
-        let err = fetch_first_kline(&client, &server.uri(), Market::Um, "NOPEUSDT")
-            .await
-            .unwrap_err();
+        let err = fetch_first_kline(
+            &client,
+            &server.uri(),
+            Market::Um,
+            "NOPEUSDT",
+            &SourceHealth::new("test"),
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, StartDateError::UnknownSymbol { .. }));
         assert!(err.to_string().contains("NOPEUSDT"));
+    }
+
+    // — circuit breaker —
+
+    #[tokio::test]
+    async fn a_source_level_failure_opens_the_circuit_after_two_lookups() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let health = SourceHealth::new("test api");
+        for _ in 0..2 {
+            let result = fetch_first_kline_with_window(
+                &client,
+                &server.uri(),
+                Market::Um,
+                "BTCUSDT",
+                &health,
+                std::time::Duration::from_millis(50),
+            )
+            .await;
+            assert!(result.is_err());
+        }
+        assert!(health.is_open());
+
+        let requests_before = server.received_requests().await.unwrap().len();
+        let err = fetch_first_kline_with_window(
+            &client,
+            &server.uri(),
+            Market::Um,
+            "ETHUSDT",
+            &health,
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, StartDateError::Unavailable { .. }), "{err:?}");
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            requests_before,
+            "an open circuit must not touch the network",
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_symbol_does_not_count_towards_the_circuit() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .set_body_string(r#"{"code":-1121,"msg":"Invalid symbol."}"#),
+            )
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let health = SourceHealth::new("test api");
+        for symbol in ["NOPE1USDT", "NOPE2USDT", "NOPE3USDT"] {
+            let _ = fetch_first_kline(&client, &server.uri(), Market::Um, symbol, &health).await;
+        }
+        assert!(
+            !health.is_open(),
+            "a typo is not a source outage; other symbols must still be looked up",
+        );
     }
 }

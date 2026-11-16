@@ -4,18 +4,24 @@ use std::time::Duration;
 
 /// Timeouts applied to one client.
 ///
-/// `read` bounds a single read, `request` bounds the whole request (including
-/// a server that dribbles a byte just inside the read timeout), and
+/// `read` bounds a single read, `request` optionally bounds the whole request
+/// (including a server that dribbles a byte just inside the read timeout), and
 /// `connect` bounds the TCP/TLS handshake. The retry budget is separate; see
 /// [`crate::retry`].
+///
+/// The default is tuned for bulk archive downloads: there is no whole-request
+/// cap, because a multi-gigabyte archive can legitimately take longer than any
+/// fixed budget, while the read timeout still turns a stalled connection into
+/// a retry. Metadata requests should set a shorter per-request timeout with
+/// [`reqwest::RequestBuilder::timeout`].
 #[derive(Debug, Clone, Copy)]
 pub struct HttpTimeouts {
     /// TCP/TLS connect budget for a single request.
     pub connect: Duration,
     /// Per-read budget, or `None` to leave a read unbounded.
     pub read: Option<Duration>,
-    /// Whole-request budget, including body download.
-    pub request: Duration,
+    /// Whole-request budget, including body download, or `None` for no cap.
+    pub request: Option<Duration>,
     /// Idle-connection lifetime in the pool.
     pub pool_idle: Duration,
     /// Maximum idle connections kept per host.
@@ -23,13 +29,13 @@ pub struct HttpTimeouts {
 }
 
 impl Default for HttpTimeouts {
-    /// Values tuned for an archive download: a 10 s handshake, a 60 s read,
-    /// a 300 s whole request and a wide connection pool.
+    /// Values tuned for an archive download: a 10 s handshake, a 60 s read
+    /// timeout, no whole-request cap and a wide connection pool.
     fn default() -> Self {
         Self {
             connect: Duration::from_secs(10),
             read: Some(Duration::from_secs(60)),
-            request: Duration::from_secs(300),
+            request: None,
             pool_idle: Duration::from_secs(30),
             pool_max_idle_per_host: 256,
         }
@@ -53,9 +59,11 @@ pub fn build_client(
     let mut builder = reqwest::Client::builder()
         .user_agent(user_agent)
         .connect_timeout(timeouts.connect)
-        .timeout(timeouts.request)
         .pool_max_idle_per_host(timeouts.pool_max_idle_per_host)
         .pool_idle_timeout(timeouts.pool_idle);
+    if let Some(request) = timeouts.request {
+        builder = builder.timeout(request);
+    }
     if let Some(read) = timeouts.read {
         builder = builder.read_timeout(read);
     }

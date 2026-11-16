@@ -79,6 +79,65 @@ pub(super) fn check_content_length(
     Ok(())
 }
 
+/// A parsed `Content-Range` header of a `206 Partial Content` response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ContentRange {
+    /// First byte position of this body within the representation.
+    pub(super) start: u64,
+    /// Last byte position of this body, inclusive.
+    pub(super) end: u64,
+    /// Total representation size; `None` for the `*` form.
+    pub(super) total: Option<u64>,
+}
+
+/// Parse `Content-Range: bytes {start}-{end}/{total}`.
+///
+/// Only the `bytes` unit is understood; any other unit is rejected. The total
+/// may be `*`, in which case the caller cannot prove the finished length and
+/// must restart rather than resume.
+///
+/// # Errors
+///
+/// Returns a reason when the header is missing, uses another unit, is
+/// malformed, or describes an impossible range (`end < start`, `total <= end`).
+pub(super) fn parse_content_range(raw: Option<&str>) -> Result<ContentRange, String> {
+    let raw = raw.ok_or_else(|| "206 response without Content-Range".to_string())?;
+    let rest = raw
+        .strip_prefix("bytes ")
+        .ok_or_else(|| format!("unsupported Content-Range unit: {raw:?}"))?;
+    let (range, total) = rest
+        .split_once('/')
+        .ok_or_else(|| format!("malformed Content-Range: {raw:?}"))?;
+    let (start, end) = range
+        .split_once('-')
+        .ok_or_else(|| format!("malformed Content-Range: {raw:?}"))?;
+    let start = start
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| format!("bad range start in Content-Range: {raw:?}"))?;
+    let end = end
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| format!("bad range end in Content-Range: {raw:?}"))?;
+    if end < start {
+        return Err(format!("inverted range in Content-Range: {raw:?}"));
+    }
+    let total = match total.trim() {
+        "*" => None,
+        value => Some(
+            value
+                .parse::<u64>()
+                .map_err(|_| format!("bad total in Content-Range: {raw:?}"))?,
+        ),
+    };
+    if let Some(total) = total
+        && end >= total
+    {
+        return Err(format!("range end {end} is outside total {total}"));
+    }
+    Ok(ContentRange { start, end, total })
+}
+
 /// Optionally check that a finished file is a readable zip archive.
 ///
 /// A corrupt archive is worth another attempt, so the caller treats this as
@@ -120,5 +179,68 @@ mod tests {
     fn zip_magic_constant_is_the_local_file_signature() {
         assert_eq!(ZIP_MAGIC, b"PK\x03\x04");
         assert_eq!(ZIP_MAGIC.len(), 4);
+    }
+
+    // — Content-Range —
+
+    #[test]
+    fn parses_a_complete_content_range() {
+        assert_eq!(
+            parse_content_range(Some("bytes 500-1233/1234")).unwrap(),
+            ContentRange {
+                start: 500,
+                end: 1233,
+                total: Some(1234),
+            }
+        );
+    }
+
+    #[test]
+    fn accepts_the_unknown_total_form() {
+        let range = parse_content_range(Some("bytes 0-99/*")).unwrap();
+        assert_eq!(range.start, 0);
+        assert_eq!(range.end, 99);
+        assert_eq!(range.total, None);
+    }
+
+    #[test]
+    fn rejects_a_missing_header() {
+        assert!(parse_content_range(None).is_err());
+    }
+
+    #[test]
+    fn rejects_another_unit() {
+        assert!(parse_content_range(Some("items 0-99/100")).is_err());
+    }
+
+    #[test]
+    fn rejects_malformed_values() {
+        for raw in [
+            "bytes 0-99",
+            "bytes -99/100",
+            "bytes 0-/100",
+            "bytes a-b/c",
+            "bytes 0-99/abc",
+        ] {
+            assert!(parse_content_range(Some(raw)).is_err(), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_an_inverted_or_out_of_bounds_range() {
+        assert!(parse_content_range(Some("bytes 99-0/100")).is_err());
+        assert!(parse_content_range(Some("bytes 0-100/100")).is_err());
+    }
+
+    #[test]
+    fn content_length_accepts_an_exact_body() {
+        assert!(check_content_length(10, Some(10), "http://x").is_ok());
+        assert!(check_content_length(10, None, "http://x").is_ok());
+    }
+
+    #[test]
+    fn content_length_rejects_a_short_or_long_body() {
+        assert!(check_content_length(9, Some(10), "http://x").is_err());
+        assert!(check_content_length(11, Some(10), "http://x").is_err());
     }
 }

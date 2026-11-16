@@ -20,6 +20,14 @@ symbol = ["BTCUSDT"]  # 必填: 非空, 字符集 [A-Za-z0-9_]；运行时转大
 # output_dir = "path/to/data" # 可选: 共享数据根目录；缺省 "data"
 # concurrency = 64            # 可选: 0 < c ≤ 1024；单个 pair 内最大并发
 # not_found_pct_threshold = 50.0 # 可选: 0 < t ≤ 100；404 占比达到 t 判失败
+#
+# 可选: 共享 HTTP client 超时，单位秒。
+# read = 0 关闭读超时；request = 0（默认）不限制整请求时长，避免大文件被误杀。
+# 起始日查询另有 30s 窗口 / 20s 单请求上限，不受这里影响。
+# [http]
+# connect_timeout_secs = 10 # 1..=600
+# read_timeout_secs = 60    # 0 关闭；上限 86400
+# request_timeout_secs = 0  # 0 关闭；上限 86400
 
 # K 线类：必须提供 intervals。
 #   spot daily: 1s..1d；spot monthly: 1s..1mo

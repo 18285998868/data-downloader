@@ -23,6 +23,10 @@ pub use backon::ExponentialBuilder as RetryPolicy;
 
 /// Default retry policy: 500 ms initial delay, 1.5x growth, 60 s cap, bounded
 /// by the 120 s cumulative-sleep budget.
+///
+/// Jitter is enabled so concurrent downloads that fail together do not retry
+/// in lockstep against a rate-limited or recovering server. The `Retry-After`
+/// header keeps priority over the jittered schedule; see [`Retry::run`].
 #[must_use]
 pub fn default_retry_policy() -> RetryPolicy {
     RetryPolicy::new()
@@ -30,6 +34,7 @@ pub fn default_retry_policy() -> RetryPolicy {
         .with_max_delay(Duration::from_secs(60))
         .with_factor(1.5)
         .with_total_delay(Some(RETRY_WINDOW))
+        .with_jitter()
         .without_max_times()
 }
 
@@ -264,6 +269,36 @@ mod tests {
         let retry = Retry::new(default_retry_policy(), RETRY_WINDOW);
         assert!(!retry.is_expired());
         assert!(retry.deadline() > Instant::now());
+    }
+
+    /// Without jitter, every download in a batch that failed on the same 503
+    /// would retry at exactly the same instant. Jitter adds a random value
+    /// below the exponential base, so each delay must sit strictly inside
+    /// `(base, 2 * base)` instead of equalling the base itself.
+    #[test]
+    fn the_default_schedule_is_jittered() {
+        use backon::BackoffBuilder as _;
+
+        // The seed keeps the assertion deterministic; the production policy
+        // seeds from the OS. `total_delay` is lifted only because this test
+        // inspects more delays than the 120 s budget would allow.
+        let delays: Vec<Duration> = default_retry_policy()
+            .with_total_delay(None)
+            .with_max_times(2)
+            .with_jitter_seed(0x5EED)
+            .build()
+            .collect();
+        assert_eq!(delays.len(), 2, "the policy must schedule every retry");
+        assert!(
+            delays[0] > Duration::from_millis(500) && delays[0] < Duration::from_millis(1000),
+            "the first delay must be jittered inside (500ms, 1s): {:?}",
+            delays[0],
+        );
+        assert!(
+            delays[1] > Duration::from_millis(750) && delays[1] < Duration::from_millis(1500),
+            "the second delay must be jittered inside (750ms, 1.5s): {:?}",
+            delays[1],
+        );
     }
 
     #[tokio::test]

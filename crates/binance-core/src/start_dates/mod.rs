@@ -23,13 +23,16 @@
 //! masquerade as success.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 mod archive;
 mod error;
+mod health;
 mod market;
 mod merge;
 
 pub(crate) use self::error::StartDateError;
+use self::health::SourceHealth;
 pub(crate) use merge::resolve_start;
 use merge::{resolve_job_start, start_fallback};
 
@@ -43,6 +46,19 @@ use crate::dataset::DownloadJob;
 use crate::endpoints::Endpoints;
 use crate::limits::MAX_BATCH_ERRORS;
 use crate::prepare::PreparedRun;
+
+/// Retry budget for one start-date lookup.
+///
+/// Much shorter than the download window: this is metadata, and a dead source
+/// must not stall the pre-flight of a long symbol list. The circuit breaker
+/// below bounds the aggregate cost to a couple of windows per source.
+const LOOKUP_RETRY_WINDOW: Duration = Duration::from_secs(30);
+
+/// Per-request budget for one lookup attempt.
+///
+/// Overrides the shared client's (absent) whole-request cap, so one stalled
+/// metadata request cannot outlive the retry window by much.
+const LOOKUP_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The start date of one (symbol, job).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +146,14 @@ pub(crate) async fn resolve_start_dates(
     };
 
     let market = cfg.market();
+    // One circuit per source, shared by every concurrent lookup. Both start
+    // closed; they only open after repeated source-level failures.
+    let market_health = SourceHealth::new("market API");
+    let archive_health = SourceHealth::new("archive listing");
+    // Borrow the circuits so the `FnMut` mapping closure can hand a copy of
+    // each shared reference to every lookup task.
+    let market_health = &market_health;
+    let archive_health = &archive_health;
     let mut pending = stream_iter(symbols.iter().cloned().map(|sym| {
         let client = client.clone();
         async move {
@@ -146,6 +170,7 @@ pub(crate) async fn resolve_start_dates(
                     market,
                     endpoints.exchange_api(market),
                     &sym,
+                    market_health,
                 ),
                 crate::start_dates::archive::archive_dates(
                     &client,
@@ -154,6 +179,7 @@ pub(crate) async fn resolve_start_dates(
                     market,
                     &sym,
                     jobs,
+                    archive_health,
                 ),
             );
             (sym, api, archive)

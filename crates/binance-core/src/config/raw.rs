@@ -24,6 +24,46 @@ pub(crate) struct RawDataset {
     pub(crate) intervals: Vec<Interval>,
 }
 
+/// Optional `[http]` table: timeouts of the shared client.
+///
+/// The whole-request cap defaults to zero (no cap) because a multi-gigabyte
+/// monthly archive can legitimately take longer than any fixed budget; the
+/// read timeout still turns a stalled connection into a retry.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+// The three TOML keys intentionally share the `_timeout_secs` suffix so the
+// table reads as one unit; renaming them would break that contract.
+#[allow(clippy::struct_field_names)]
+pub(crate) struct RawHttp {
+    /// TCP/TLS handshake budget, in seconds.
+    #[serde(default = "default_connect_timeout_secs")]
+    pub(crate) connect_timeout_secs: u64,
+    /// Per-read idle budget, in seconds; `0` disables it.
+    #[serde(default = "default_read_timeout_secs")]
+    pub(crate) read_timeout_secs: u64,
+    /// Whole-request budget, in seconds; `0` means no cap.
+    #[serde(default)]
+    pub(crate) request_timeout_secs: u64,
+}
+
+impl Default for RawHttp {
+    fn default() -> Self {
+        Self {
+            connect_timeout_secs: default_connect_timeout_secs(),
+            read_timeout_secs: default_read_timeout_secs(),
+            request_timeout_secs: 0,
+        }
+    }
+}
+
+fn default_connect_timeout_secs() -> u64 {
+    10
+}
+
+fn default_read_timeout_secs() -> u64 {
+    60
+}
+
 /// Application configuration as written in TOML.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,6 +89,9 @@ pub(crate) struct RawConfig {
     /// percent (`0 < t ≤ 100`).
     #[serde(default)]
     pub(crate) not_found_pct_threshold: Option<f64>,
+    /// HTTP client timeouts.
+    #[serde(default)]
+    pub(crate) http: RawHttp,
     /// Dataset entries to download.
     pub(crate) dataset: Vec<RawDataset>,
 }
