@@ -92,8 +92,10 @@ async fn run_downloads_a_complete_month_once() {
 }
 
 #[tokio::test]
-async fn run_tolerates_a_missing_archive_file() {
-    // D2: 404 is never a failure, so the run still succeeds.
+async fn run_fails_when_every_requested_file_is_missing() {
+    // The only file in the window is absent: the run downloaded nothing, so
+    // exiting successfully would claim coverage it does not have. This is the
+    // unambiguous all-404 case, independent of any configured threshold.
     let (endpoints, server) = mock_exchange().await;
     mock_fapi(
         &server,
@@ -105,10 +107,51 @@ async fn run_tolerates_a_missing_archive_file() {
 
     let dir = tempfile::tempdir().unwrap();
     let cfg = config_for(dir.path(), true);
+    let err = run_with_endpoints(&cfg, endpoints, CancelToken::new())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("every requested file was missing"),
+        "got {err}"
+    );
+    assert_eq!(downloaded(dir.path()), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn run_skips_a_file_whose_checksum_sidecar_is_missing() {
+    // Two files, one sidecar missing: the archive is never fetched for the
+    // second file, so the run keeps the first and reports one not-found.
+    let (endpoints, server) = mock_exchange().await;
+    mock_fapi(
+        &server,
+        "BTCUSDT",
+        ResponseTemplate::new(200).set_body_string(KLINE),
+    )
+    .await;
+    mock_archive_any(&server, ResponseTemplate::new(200).set_body_bytes(ZIP)).await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/data/futures/um/daily/klines/BTCUSDT/1d/BTCUSDT-1d-2020-01-02.zip.CHECKSUM",
+        ))
+        .respond_with(ResponseTemplate::new(404))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            "market = \"futures/um\"\nsymbol = [\"BTCUSDT\"]\nstart = \"2020-01-01\"\n\
+             end = \"2020-01-02\"\noutput_dir = \"{}\"\n\n\
+             [[dataset]]\ntype = \"klines\"\nperiods = [\"daily\"]\nintervals = [\"1d\"]\n",
+            dir.path().join("out").display()
+        ),
+    );
     run_with_endpoints(&cfg, endpoints, CancelToken::new())
         .await
         .unwrap();
-    assert_eq!(downloaded(dir.path()), Vec::<String>::new());
+    assert_eq!(downloaded(dir.path()), vec!["BTCUSDT-1d-2020-01-01.zip"]);
 }
 
 #[tokio::test]

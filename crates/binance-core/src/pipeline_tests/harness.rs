@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use sha2::{Digest as _, Sha256};
 use wiremock::matchers::{method, path, path_regex, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -19,9 +20,28 @@ pub(super) const KLINE_2021_06_01: &str =
 
 /// One mock server serving both the archive and `fapi`; they are told apart
 /// by path (`/fapi/...` vs `/data/...`).
+///
+/// Every archive gets a matching `.CHECKSUM` sidecar, so the pipeline tests
+/// exercise the production default (verification on). A test that needs a
+/// mismatching sidecar mounts a more specific mock afterwards.
 pub(super) async fn mock_exchange() -> (Endpoints, MockServer) {
     let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"\.zip\.CHECKSUM$"))
+        .respond_with(|request: &wiremock::Request| {
+            let path = request.url.path();
+            let archive = path.strip_suffix(".CHECKSUM").unwrap_or(path);
+            ResponseTemplate::new(200).set_body_string(checksum_body(archive))
+        })
+        .mount(&server)
+        .await;
     (Endpoints::for_tests(server.uri()), server)
+}
+
+/// The `sha256sum`-style sidecar for an archive whose body is [`ZIP`].
+fn checksum_body(archive_path: &str) -> String {
+    let name = archive_path.rsplit('/').next().unwrap_or("archive.zip");
+    format!("{:x}  {name}\n", Sha256::digest(ZIP))
 }
 
 /// Answer `fapi` klines for `symbol` with `template`.
@@ -49,7 +69,7 @@ pub(super) async fn mock_archive(server: &MockServer, template: ResponseTemplate
 /// is. The `fapi` path is excluded so the two never overlap.
 pub(super) async fn mock_archive_any(server: &MockServer, template: ResponseTemplate) {
     Mock::given(method("GET"))
-        .and(path_regex("^/data/futures/um/daily/klines/.*"))
+        .and(path_regex(r"^/data/futures/um/daily/klines/.*\.zip$"))
         .respond_with(template)
         .mount(server)
         .await;

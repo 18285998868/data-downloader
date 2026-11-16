@@ -88,7 +88,7 @@ pub(crate) async fn run(
     // final say. Every in-flight download holds a socket *and* a temporary
     // file, so exceeding the limit turns into `EMFILE` and a wave of failed
     // downloads rather than a faster run.
-    let concurrency = crate::limits::effective_concurrency(cfg.concurrency());
+    let concurrency = dd_common::limits::effective_concurrency(cfg.concurrency());
     if concurrency < cfg.concurrency() {
         tracing::warn!(
             requested = cfg.concurrency(),

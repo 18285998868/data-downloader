@@ -20,19 +20,37 @@ pub struct RunOptions {
     /// reject truncated bodies and HTML error pages, and reading the central
     /// directory costs an extra pass over every file.
     pub verify: bool,
+    /// Skip the `.CHECKSUM` sidecar verification.
+    ///
+    /// Off by default: every archive Binance publishes has a sidecar, and its
+    /// SHA-256 is computed while the body streams, so verification costs one
+    /// small request and no extra file read. Set this only when the sidecar is
+    /// known to be unavailable.
+    pub skip_checksum: bool,
 }
 
 impl RunOptions {
-    /// Options with every optional behaviour off.
+    /// Options with every optional behaviour off (checksum verification stays
+    /// on: it is the default, not an opt-in).
     #[must_use]
     pub const fn new() -> Self {
-        Self { verify: false }
+        Self {
+            verify: false,
+            skip_checksum: false,
+        }
     }
 
     /// Turn the zip validation on or off.
     #[must_use]
     pub const fn with_verify(mut self, verify: bool) -> Self {
         self.verify = verify;
+        self
+    }
+
+    /// Turn the `.CHECKSUM` sha256 verification on or off.
+    #[must_use]
+    pub const fn with_checksum(mut self, enabled: bool) -> Self {
+        self.skip_checksum = !enabled;
         self
     }
 }
@@ -95,7 +113,11 @@ async fn run_pipeline(
     let cfg = config::load(config_path).await?;
     let prepared = prepare::run(&cfg, endpoints, cancel).await?;
     let dates = start_dates::resolve(&prepared, &cfg).await;
-    let summary = download::run(&prepared, &cfg, &dates, options.verify).await;
+    let checks = download::DownloadChecks {
+        zip: options.verify,
+        sha256: !options.skip_checksum,
+    };
+    let summary = download::run(&prepared, &cfg, &dates, checks).await;
     report::finish(&prepared, &cfg, &dates, &summary)
 }
 

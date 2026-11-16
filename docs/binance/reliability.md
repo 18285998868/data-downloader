@@ -20,13 +20,16 @@ https://s3-ap-northeast-1.amazonaws.com/data.binance.vision?delimiter=/&max-keys
 2. 临时性 API 失败且配置了 `start`：降级到配置日期，只 WARN。
 3. 临时性 API 失败且没有 `start`、归档也没有数据：该币跳过并计入报告。
 4. 归档清单不可用：退回 API 日期。
-5. 单个文件 404：计入 `not_found`，默认不改变退出码。
+5. 单个文件 404：计入 `not_found`，本身不改变退出码。
+6. 整轮没有任何成功、且所有已完成请求都是 404：判失败，避免“什么都没下到”却报告成功。
+7. `.CHECKSUM` sidecar 缺失按该文件 404 处理；sidecar 格式错误或 sha256 不符判该文件失败。
 
 ## 模块三：404 阈值
 
 1. 404 单次即止，不重试。
 2. 配置 `not_found_pct_threshold = t` 后，本轮 404 占比达到 `t` 即判失败。
 3. 取消导致样本不完整时不应用阈值，避免 Ctrl-C 把正常续传变成失败。
+4. 未配置阈值时，全 404（下载量为 0）仍然判失败；部分 404 仍按容忍处理。
 
 ```toml
 not_found_pct_threshold = 50.0
@@ -44,12 +47,14 @@ not_found_pct_threshold = 50.0
 
 ## 模块五：重试与落盘
 
-1. 可重试：连接错误、5xx、408、429、zip 校验失败、截断响应。
-2. 不重试：404、其余 4xx、未知币种、认证/参数错误。
+1. 可重试：连接错误、5xx、408、429、sha256 不符、zip 校验失败、截断响应。
+2. 不重试：404、其余 4xx、未知币种、认证/参数错误、`.CHECKSUM` 格式错误。
 3. 429/503 的 `Retry-After` 优先于指数退避；总重试窗口 120 秒。
-4. 先写 `{dest}.{pid}.tmp`，校验魔数与 `Content-Length`，`fsync` 后 `rename` 原子替换
+4. 先取 `<url>.CHECKSUM`（30 秒超时），再流式下载归档并同步计算 sha256；
+   摘要与 sidecar 一致才进入落盘校验。校验和默认开启，`--no-checksum` 可关闭。
+5. 先写 `{dest}.{pid}.tmp`，校验 sha256、魔数与 `Content-Length`，`fsync` 后 `rename` 原子替换
    （`dd_common::transfer::TempFile`）。
-5. 崩溃残留的 `.tmp` 在下次扫描时按 mtime 超过 5 分钟回收。
+6. 崩溃残留的 `.tmp` 在下次扫描时按 mtime 超过 5 分钟回收。
 
 ## 模块六：系统性故障
 
@@ -67,7 +72,9 @@ not_found_pct_threshold = 50.0
 | 月档未发布完整 | 只请求完整月份 |
 | 本地已有文件 | 扫描一次并剔除；重复执行安全 |
 | 服务端返回 HTML / 截断 | 校验 zip 魔数与 `Content-Length`，不符重试 |
+| 传输中位翻转 / CDN 旧对象 | `.CHECKSUM` sha256 流式校验，不符重试且不落盘 |
 | zip 结构损坏 | `--verify` 校验中央目录；旧文件用 `binance-data-verify` |
+| 全部 404 | 下载量为 0 即判失败，不会静默成功 |
 | 系统性故障 | 连续 5 个 pair 失败即熔断，重跑续传 |
 | 慢速滴水响应 | 整体请求超时 300s |
 | 并发超过 fd 上限 | 按 `RLIMIT_NOFILE` 收紧并发 |
@@ -78,7 +85,7 @@ not_found_pct_threshold = 50.0
 ## 模块八：退出码
 
 1. `0`：全部成功，或被 Ctrl-C 取消。
-2. `1`：配置错误、起始日解析致命失败、下载失败、404 占比超阈值。
+2. `1`：配置错误、起始日解析致命失败、下载失败、全 404、404 占比超阈值。
 3. 错误输出到 stderr；成功摘要输出到 stdout。
 
 ```bash

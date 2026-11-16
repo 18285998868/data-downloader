@@ -57,6 +57,8 @@ zip = { version = "9", default-features = false }
 # Reads the process' `RLIMIT_NOFILE`, so the concurrency can be capped by what
 # the process may actually open.
 rlimit = "0.11"
+# Verifies the `.CHECKSUM` sidecar Binance publishes next to every archive.
+sha2 = "0.10"
 tempfile = "3"
 wiremock = "0.6"
 

@@ -77,6 +77,10 @@ struct StatusVerdict {
 
 /// Classify an HTTP response: `None` means success.
 ///
+/// Only a full `200 OK` is a complete `.bi5` container. Accepting every 2xx
+/// would let an unexpected `206 Partial Content` land a truncated payload, and
+/// a `204 No Content` land an empty file the cache would treat as complete.
+///
 /// `retry_after` is the server-supplied wait hint (from `Retry-After`). It is
 /// carried in [`RetryError::Transient`], where the shared retry loop clamps it
 /// to the remaining budget before sleeping.
@@ -85,7 +89,7 @@ fn classify_status(
     retry_after: Option<Duration>,
     url: &str,
 ) -> Option<StatusVerdict> {
-    if status.is_success() {
+    if status == reqwest::StatusCode::OK {
         return None;
     }
     let reason = format!("HTTP {status}");
@@ -375,10 +379,21 @@ mod tests {
     // — status classification —
 
     #[test]
-    fn classify_2xx_is_success() {
-        for code in [200u16, 201, 204, 206] {
+    fn classify_only_200_is_success() {
+        assert!(classify_status(reqwest::StatusCode::OK, None, "u").is_none());
+        // A 2xx is not automatically a complete payload: 206 would land a
+        // truncated file and 204 an empty one.
+        for code in [201u16, 202, 204, 206] {
             let status = reqwest::StatusCode::from_u16(code).unwrap();
-            assert!(classify_status(status, None, "u").is_none(), "{code}");
+            let verdict = classify_status(status, None, "u")
+                .unwrap_or_else(|| panic!("HTTP {code} must not be accepted as a complete .bi5"));
+            assert!(!verdict.transient, "HTTP {code} must be permanent");
+            match verdict.error {
+                crate::AppError::DownloadFailed { reason, .. } => {
+                    assert!(reason.contains(&code.to_string()), "{reason}");
+                }
+                other => panic!("unexpected: {other:?}"),
+            }
         }
     }
 

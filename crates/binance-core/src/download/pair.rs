@@ -38,7 +38,7 @@ pub(super) async fn run_one(
     symbol: &str,
     job: DownloadJob,
     ctx: &PairCtx<'_>,
-    verify: bool,
+    checks: fetch::DownloadChecks,
 ) -> Result<DownloadStats, DownloadFailure> {
     // Monthly jobs align down to the first day of the month and stop at the
     // last *complete* month; daily jobs use the resolved day range as-is.
@@ -102,7 +102,7 @@ pub(super) async fn run_one(
         tasks,
         ctx.prepared.concurrency,
         &ctx.prepared.cancel,
-        verify,
+        checks,
     )
     .await;
     // Log the outcome either way: the stats explain how far the pair got even

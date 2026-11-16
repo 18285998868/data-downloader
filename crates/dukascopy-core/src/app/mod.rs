@@ -233,7 +233,19 @@ async fn run_pipeline(
     // The scan is one pass over the output tree; the public wrapper documents
     // the policy.
     let local = scan_local_files(&cfg.source_root()).await?;
-    let concurrency = cfg.concurrency();
+    let requested = cfg.concurrency();
+    // The configured value is a request; the descriptor limit has the final
+    // say. Every in-flight download holds a socket and a temporary file, so
+    // exceeding the limit turns into `EMFILE` and a wave of failed downloads.
+    let effective = dd_common::limits::effective_concurrency(requested.get());
+    let concurrency = std::num::NonZeroUsize::new(effective).unwrap_or(std::num::NonZeroUsize::MIN);
+    if effective < requested.get() {
+        tracing::warn!(
+            requested = requested.get(),
+            effective,
+            "concurrency reduced to fit the process descriptor limit",
+        );
+    }
 
     tracing::info!(
         symbols = cfg.symbols().len(),

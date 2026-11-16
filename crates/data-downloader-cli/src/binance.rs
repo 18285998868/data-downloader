@@ -25,6 +25,12 @@ pub struct Cli {
     /// truncated bodies and HTML error pages.
     #[arg(long = "verify")]
     pub verify: bool,
+    /// Skip the `.CHECKSUM` sha256 verification.
+    ///
+    /// Verification is on by default; every archive Binance publishes has a
+    /// sidecar and its digest is computed while the body streams.
+    #[arg(long = "no-checksum")]
+    pub no_checksum: bool,
 }
 
 #[cfg(test)]
@@ -36,6 +42,19 @@ mod tests {
     fn parses_config_flag() {
         let cli = Cli::try_parse_from(["app", "-c", "foo.toml"]).unwrap();
         assert_eq!(cli.config.to_str().unwrap(), "foo.toml");
+    }
+
+    #[test]
+    fn checksum_verification_is_on_by_default() {
+        let cli = Cli::try_parse_from(["app", "-c", "foo.toml"]).unwrap();
+        assert!(!cli.no_checksum);
+        assert!(!cli.verify);
+    }
+
+    #[test]
+    fn parses_no_checksum_flag() {
+        let cli = Cli::try_parse_from(["app", "-c", "foo.toml", "--no-checksum"]).unwrap();
+        assert!(cli.no_checksum);
     }
 
     #[test]

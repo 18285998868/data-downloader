@@ -6,6 +6,8 @@ use dd_common::retry::{
 };
 use dd_common::transfer::{TempFile, TransferError};
 
+use super::DownloadChecks;
+use super::checksum;
 use super::validate;
 use crate::cancel::CancelToken;
 use crate::download::DownloadError;
@@ -19,9 +21,11 @@ use crate::download::tasks::DownloadTask;
 /// [`dd_common::scan::scan_local_files`] pass reclaims after the liveness
 /// window.
 ///
-/// When `verify` is set, the finished file is additionally opened as a zip
-/// archive and checked to hold at least one entry; a corrupt archive is
-/// retried like any other transient failure.
+/// When `checks.sha256` is set, the `.CHECKSUM` sidecar is fetched first and
+/// the body's SHA-256 is computed while it streams; a mismatch is retried and
+/// never lands. When `checks.zip` is set, the finished file is additionally
+/// opened as a zip archive and checked to hold at least one entry; a corrupt
+/// archive is retried like any other transient failure.
 ///
 /// Returns [`DownloadError::Cancelled`] as soon as `cancel` fires, which
 /// abandons the in-flight request without landing a partial destination file.
@@ -37,7 +41,7 @@ pub(crate) async fn download_to_file(
     client: &reqwest::Client,
     task: &DownloadTask,
     cancel: &CancelToken,
-    verify: bool,
+    checks: DownloadChecks,
 ) -> Result<(), DownloadError> {
     download_to_file_with_backoff(
         client,
@@ -45,7 +49,7 @@ pub(crate) async fn download_to_file(
         default_retry_policy(),
         RETRY_WINDOW,
         cancel,
-        verify,
+        checks,
     )
     .await
 }
@@ -63,7 +67,7 @@ async fn download_to_file_with_backoff(
     policy: RetryPolicy,
     window: std::time::Duration,
     cancel: &CancelToken,
-    verify: bool,
+    checks: DownloadChecks,
 ) -> Result<(), DownloadError> {
     let deadline = std::time::Instant::now() + window;
     let op = || {
@@ -82,6 +86,23 @@ async fn download_to_file_with_backoff(
                     reason: "retry window elapsed".into(),
                 }));
             }
+
+            // Fetch the sidecar before the archive: a checksum failure means
+            // there is nothing worth downloading, and the body can then be
+            // hashed as it streams instead of being read a second time.
+            let expected = if checks.sha256 {
+                let Some(file) = dest.file_name().and_then(|name| name.to_str()) else {
+                    return Err(RetryError::Permanent(DownloadError::Failed {
+                        url: u,
+                        reason: "destination has no file name".into(),
+                    }));
+                };
+                Some(checksum::fetch(&c, &u, file).await?)
+            } else {
+                None
+            };
+            let mut hasher = expected.as_ref().map(|_| checksum::Hasher::new());
+
             let mut resp = match c.get(&u).send().await {
                 Ok(r) => r,
                 Err(e) => {
@@ -134,6 +155,9 @@ async fn download_to_file_with_backoff(
             temp.write(&head)
                 .await
                 .map_err(|e| RetryError::Permanent(io_error(e)))?;
+            if let Some(hasher) = &mut hasher {
+                hasher.update(&head);
+            }
 
             loop {
                 let chunk = match resp.chunk().await {
@@ -149,6 +173,9 @@ async fn download_to_file_with_backoff(
                 temp.write(&chunk)
                     .await
                     .map_err(|e| RetryError::Permanent(io_error(e)))?;
+                if let Some(hasher) = &mut hasher {
+                    hasher.update(&chunk);
+                }
             }
 
             // The body must match Content-Length when the server provided it.
@@ -159,9 +186,21 @@ async fn download_to_file_with_backoff(
                 });
             }
 
+            // The digest is the strongest check: it covers every byte, not
+            // just the header and the length. A mismatch is retried because a
+            // CDN can serve a stale object while a fresh one propagates.
+            if let (Some(hasher), Some(expected)) = (hasher, expected.as_ref())
+                && let Err(e) = hasher.verify(expected, &u)
+            {
+                return Err(RetryError::Transient {
+                    err: e,
+                    retry_after: None,
+                });
+            }
+
             // Optional structural check of the finished file. A corrupt
             // archive is worth another attempt, so it is transient.
-            if let Err(e) = validate::check_archive(temp.path(), &u, verify).await {
+            if let Err(e) = validate::check_archive(temp.path(), &u, checks.zip).await {
                 return Err(RetryError::Transient {
                     err: e,
                     retry_after: None,
@@ -195,6 +234,22 @@ mod tests {
 
     /// Minimal body accepted by the zip-magic check.
     const ZIP_BODY: &[u8] = b"PK\x03\x04fake-zip-body";
+
+    /// Neither optional content check.
+    const NO_CHECKS: DownloadChecks = DownloadChecks {
+        zip: false,
+        sha256: false,
+    };
+    /// Structural zip check only.
+    const ZIP_ONLY: DownloadChecks = DownloadChecks {
+        zip: true,
+        sha256: false,
+    };
+    /// `.CHECKSUM` sha256 verification only.
+    const CHECKSUM_ONLY: DownloadChecks = DownloadChecks {
+        zip: false,
+        sha256: true,
+    };
 
     /// Policy that never retries (one attempt).
     fn no_retry() -> RetryPolicy {
@@ -238,9 +293,15 @@ mod tests {
         let client = reqwest::Client::new();
         let cancel = CancelToken::new();
         let task = make_task(&server, dir.path());
-        let result =
-            download_to_file_with_backoff(&client, &task, no_retry(), RETRY_WINDOW, &cancel, false)
-                .await;
+        let result = download_to_file_with_backoff(
+            &client,
+            &task,
+            no_retry(),
+            RETRY_WINDOW,
+            &cancel,
+            NO_CHECKS,
+        )
+        .await;
         assert!(result.is_ok());
         assert_eq!(std::fs::read(&task.dest).unwrap(), ZIP_BODY);
         assert!(!dd_common::transfer::temp_path_for(&task.dest).exists());
@@ -258,9 +319,15 @@ mod tests {
         let client = reqwest::Client::new();
         let cancel = CancelToken::new();
         let task = make_task(&server, dir.path());
-        let result =
-            download_to_file_with_backoff(&client, &task, no_retry(), RETRY_WINDOW, &cancel, false)
-                .await;
+        let result = download_to_file_with_backoff(
+            &client,
+            &task,
+            no_retry(),
+            RETRY_WINDOW,
+            &cancel,
+            NO_CHECKS,
+        )
+        .await;
         assert!(matches!(result, Err(DownloadError::Failed { .. })));
         assert!(!task.dest.exists());
         assert!(!dd_common::transfer::temp_path_for(&task.dest).exists());
@@ -278,9 +345,15 @@ mod tests {
         let client = reqwest::Client::new();
         let cancel = CancelToken::new();
         let task = make_task(&server, dir.path());
-        let result =
-            download_to_file_with_backoff(&client, &task, no_retry(), RETRY_WINDOW, &cancel, false)
-                .await;
+        let result = download_to_file_with_backoff(
+            &client,
+            &task,
+            no_retry(),
+            RETRY_WINDOW,
+            &cancel,
+            NO_CHECKS,
+        )
+        .await;
         assert!(matches!(result, Err(DownloadError::NotFound { .. })));
     }
 
@@ -296,9 +369,15 @@ mod tests {
         let client = reqwest::Client::new();
         let cancel = CancelToken::new();
         let task = make_task(&server, dir.path());
-        let result =
-            download_to_file_with_backoff(&client, &task, no_retry(), RETRY_WINDOW, &cancel, false)
-                .await;
+        let result = download_to_file_with_backoff(
+            &client,
+            &task,
+            no_retry(),
+            RETRY_WINDOW,
+            &cancel,
+            NO_CHECKS,
+        )
+        .await;
         match result {
             Err(DownloadError::Failed { reason, .. }) => assert!(reason.contains("206")),
             other => panic!("expected DownloadFailed, got {other:?}"),
@@ -345,7 +424,7 @@ mod tests {
             default_retry_policy(),
             RETRY_WINDOW,
             &cancel,
-            false,
+            NO_CHECKS,
         )
         .await;
         assert!(result.is_ok());
@@ -390,7 +469,7 @@ mod tests {
             default_retry_policy(),
             RETRY_WINDOW,
             &cancel,
-            false,
+            NO_CHECKS,
         )
         .await;
         assert!(result.is_ok());
@@ -420,7 +499,7 @@ mod tests {
                 default_retry_policy(),
                 std::time::Duration::from_millis(100),
                 &cancel,
-                false,
+                NO_CHECKS,
             ),
         )
         .await;
@@ -440,9 +519,15 @@ mod tests {
         let client = reqwest::Client::new();
         let cancel = CancelToken::new();
         let task = make_task(&server, dir.path());
-        let result =
-            download_to_file_with_backoff(&client, &task, no_retry(), RETRY_WINDOW, &cancel, false)
-                .await;
+        let result = download_to_file_with_backoff(
+            &client,
+            &task,
+            no_retry(),
+            RETRY_WINDOW,
+            &cancel,
+            NO_CHECKS,
+        )
+        .await;
         assert!(matches!(result, Err(DownloadError::Failed { .. })));
     }
 
@@ -484,7 +569,7 @@ mod tests {
             default_retry_policy(),
             RETRY_WINDOW,
             &cancel,
-            false,
+            NO_CHECKS,
         )
         .await;
         assert!(result.is_ok());
@@ -505,9 +590,15 @@ mod tests {
         let task = make_task(&server, dir.path());
         // 4xx (other than 404/429) is permanent: one attempt, no retry, and no
         // filesystem side effects at all.
-        let result =
-            download_to_file_with_backoff(&client, &task, no_retry(), RETRY_WINDOW, &cancel, false)
-                .await;
+        let result = download_to_file_with_backoff(
+            &client,
+            &task,
+            no_retry(),
+            RETRY_WINDOW,
+            &cancel,
+            NO_CHECKS,
+        )
+        .await;
         match result {
             Err(DownloadError::Failed { reason, .. }) => assert!(reason.contains("400")),
             other => panic!("expected DownloadFailed, got {other:?}"),
@@ -535,7 +626,7 @@ mod tests {
         };
         let client = reqwest::Client::new();
         let cancel = CancelToken::new();
-        download_to_file_with_backoff(&client, &task, no_retry(), RETRY_WINDOW, &cancel, false)
+        download_to_file_with_backoff(&client, &task, no_retry(), RETRY_WINDOW, &cancel, NO_CHECKS)
             .await
             .unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), ZIP_BODY);
@@ -575,7 +666,7 @@ mod tests {
                 default_retry_policy(),
                 std::time::Duration::from_millis(100),
                 &cancel,
-                false,
+                NO_CHECKS,
             ),
         )
         .await
@@ -606,9 +697,15 @@ mod tests {
         cancel.cancel();
         let task = make_task(&server, dir.path());
 
-        let result =
-            download_to_file_with_backoff(&client, &task, no_retry(), RETRY_WINDOW, &cancel, false)
-                .await;
+        let result = download_to_file_with_backoff(
+            &client,
+            &task,
+            no_retry(),
+            RETRY_WINDOW,
+            &cancel,
+            NO_CHECKS,
+        )
+        .await;
         assert!(matches!(result, Err(DownloadError::Cancelled)));
         assert!(!task.dest.exists());
     }
@@ -642,7 +739,7 @@ mod tests {
                 default_retry_policy(),
                 RETRY_WINDOW,
                 &cancel,
-                false,
+                NO_CHECKS,
             ),
         )
         .await
@@ -672,7 +769,7 @@ mod tests {
         let client = reqwest::Client::new();
         let cancel = CancelToken::new();
         let task = make_task(&server, dir.path());
-        download_to_file_with_backoff(&client, &task, no_retry(), RETRY_WINDOW, &cancel, false)
+        download_to_file_with_backoff(&client, &task, no_retry(), RETRY_WINDOW, &cancel, NO_CHECKS)
             .await
             .unwrap();
         assert_eq!(std::fs::read(&task.dest).unwrap(), ZIP_BODY);
@@ -715,7 +812,7 @@ mod tests {
         let client = reqwest::Client::new();
         let cancel = CancelToken::new();
         let task = make_task(&server, dir.path());
-        download_to_file_with_backoff(&client, &task, no_retry(), RETRY_WINDOW, &cancel, true)
+        download_to_file_with_backoff(&client, &task, no_retry(), RETRY_WINDOW, &cancel, ZIP_ONLY)
             .await
             .unwrap();
         assert_eq!(std::fs::read(&task.dest).unwrap(), valid_zip());
@@ -733,9 +830,15 @@ mod tests {
         let client = reqwest::Client::new();
         let cancel = CancelToken::new();
         let task = make_task(&server, dir.path());
-        let result =
-            download_to_file_with_backoff(&client, &task, no_retry(), RETRY_WINDOW, &cancel, true)
-                .await;
+        let result = download_to_file_with_backoff(
+            &client,
+            &task,
+            no_retry(),
+            RETRY_WINDOW,
+            &cancel,
+            ZIP_ONLY,
+        )
+        .await;
         match result {
             Err(DownloadError::Failed { reason, .. }) => {
                 assert!(reason.contains("zip verification failed"), "got: {reason}");
@@ -760,10 +863,123 @@ mod tests {
         let client = reqwest::Client::new();
         let cancel = CancelToken::new();
         let task = make_task(&server, dir.path());
-        download_to_file_with_backoff(&client, &task, no_retry(), RETRY_WINDOW, &cancel, false)
+        download_to_file_with_backoff(&client, &task, no_retry(), RETRY_WINDOW, &cancel, NO_CHECKS)
             .await
             .unwrap();
         assert!(task.dest.exists());
+    }
+
+    // — checksum sidecar —
+
+    use sha2::{Digest as _, Sha256};
+
+    const ZIP_PATH: &str =
+        "/data/binance/data/um/daily/klines/BTCUSDT/1m/BTCUSDT-1m-2024-01-01.zip";
+    const ZIP_NAME: &str = "BTCUSDT-1m-2024-01-01.zip";
+
+    fn sidecar(body: &[u8], file: &str) -> String {
+        format!("{:x}  {file}\n", Sha256::digest(body))
+    }
+
+    async fn mount_sidecar(server: &MockServer, body: String) {
+        Mock::given(method("GET"))
+            .and(path(format!("{ZIP_PATH}.CHECKSUM")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn checksum_verification_accepts_a_matching_sidecar() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(ZIP_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(ZIP_BODY))
+            .mount(&server)
+            .await;
+        mount_sidecar(&server, sidecar(ZIP_BODY, ZIP_NAME)).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let client = reqwest::Client::new();
+        let cancel = CancelToken::new();
+        let task = make_task(&server, dir.path());
+        download_to_file_with_backoff(
+            &client,
+            &task,
+            no_retry(),
+            RETRY_WINDOW,
+            &cancel,
+            CHECKSUM_ONLY,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&task.dest).unwrap(), ZIP_BODY);
+    }
+
+    #[tokio::test]
+    async fn checksum_verification_rejects_a_mismatch() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(ZIP_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(ZIP_BODY))
+            .mount(&server)
+            .await;
+        mount_sidecar(&server, sidecar(b"a different archive", ZIP_NAME)).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let client = reqwest::Client::new();
+        let cancel = CancelToken::new();
+        let task = make_task(&server, dir.path());
+        let result = download_to_file_with_backoff(
+            &client,
+            &task,
+            no_retry(),
+            RETRY_WINDOW,
+            &cancel,
+            CHECKSUM_ONLY,
+        )
+        .await;
+        match result {
+            Err(DownloadError::Failed { reason, .. }) => {
+                assert!(reason.contains("sha256 mismatch"), "got: {reason}");
+            }
+            other => panic!("expected DownloadFailed, got {other:?}"),
+        }
+        assert!(!task.dest.exists(), "a mismatching body must not land");
+        assert!(!dd_common::transfer::temp_path_for(&task.dest).exists());
+    }
+
+    #[tokio::test]
+    async fn a_missing_sidecar_skips_the_archive_without_downloading_it() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(ZIP_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(ZIP_BODY))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let client = reqwest::Client::new();
+        let cancel = CancelToken::new();
+        let task = make_task(&server, dir.path());
+        let result = download_to_file_with_backoff(
+            &client,
+            &task,
+            no_retry(),
+            RETRY_WINDOW,
+            &cancel,
+            CHECKSUM_ONLY,
+        )
+        .await;
+        assert!(matches!(result, Err(DownloadError::NotFound { .. })));
+        assert!(!task.dest.exists());
+        // The sidecar is fetched first, so the archive body was never
+        // requested: no bandwidth is spent on a file that cannot be verified.
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests.iter().all(|r| r.url.path().ends_with(".CHECKSUM")),
+            "only the sidecar should have been requested"
+        );
     }
 
     // — zip magic —
@@ -815,7 +1031,7 @@ mod tests {
             pair: "BTCUSDT".into(),
             job: m1_job(),
         };
-        download_to_file_with_backoff(&client, &task, no_retry(), RETRY_WINDOW, &cancel, false)
+        download_to_file_with_backoff(&client, &task, no_retry(), RETRY_WINDOW, &cancel, NO_CHECKS)
             .await
             .unwrap();
         assert_eq!(std::fs::read(&task.dest).unwrap(), ZIP_BODY);
@@ -834,7 +1050,7 @@ mod tests {
             pair: "BTCUSDT".into(),
             job: m1_job(),
         };
-        download_to_file_with_backoff(&client, &task, no_retry(), RETRY_WINDOW, &cancel, false)
+        download_to_file_with_backoff(&client, &task, no_retry(), RETRY_WINDOW, &cancel, NO_CHECKS)
             .await
             .unwrap();
         assert_eq!(std::fs::read(&task.dest).unwrap(), ZIP_BODY);
@@ -853,9 +1069,15 @@ mod tests {
             pair: "BTCUSDT".into(),
             job: m1_job(),
         };
-        let result =
-            download_to_file_with_backoff(&client, &task, no_retry(), RETRY_WINDOW, &cancel, false)
-                .await;
+        let result = download_to_file_with_backoff(
+            &client,
+            &task,
+            no_retry(),
+            RETRY_WINDOW,
+            &cancel,
+            NO_CHECKS,
+        )
+        .await;
         match result {
             Err(DownloadError::Failed { reason, .. }) => {
                 assert!(reason.contains("not a zip"), "unexpected: {reason}");
@@ -877,9 +1099,15 @@ mod tests {
         let client = reqwest::Client::new();
         let cancel = CancelToken::new();
         let task = make_task(&server, dir.path());
-        let result =
-            download_to_file_with_backoff(&client, &task, no_retry(), RETRY_WINDOW, &cancel, false)
-                .await;
+        let result = download_to_file_with_backoff(
+            &client,
+            &task,
+            no_retry(),
+            RETRY_WINDOW,
+            &cancel,
+            NO_CHECKS,
+        )
+        .await;
         assert!(matches!(result, Err(DownloadError::Failed { .. })));
     }
 }

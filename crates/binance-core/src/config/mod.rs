@@ -82,9 +82,9 @@ pub(crate) struct Config {
 /// a file handle and buffers, so anything beyond this is almost certainly a
 /// typo rather than intent.
 ///
-/// The effective ceiling is lower still: see [`crate::limits`], which caps the
-/// concurrency by the descriptors the process may actually open.
-const MAX_CONCURRENCY: usize = crate::limits::MAX_CONCURRENCY;
+/// The effective ceiling is lower still: see [`dd_common::limits`], which caps
+/// the concurrency by the descriptors the process may actually open.
+const MAX_CONCURRENCY: usize = dd_common::limits::MAX_CONCURRENCY;
 
 impl Config {
     /// Archive market.

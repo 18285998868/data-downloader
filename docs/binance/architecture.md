@@ -38,12 +38,13 @@ crates/binance-core/src/  下载引擎（包名 binance-core）
       urls.rs           URL / 相对路径生成（迭代器）
     fetch.rs            有界并发调度
       stream.rs         重试、流式落盘、原子 rename
+      checksum.rs       .CHECKSUM 解析、流式 sha256 校验
       validate.rs       zip magic / Content-Length / 可选 zip 校验
     error.rs            单文件下载错误
   report.rs             成功/失败判定与 FailureReport
   dataset.rs            Market / Period / Interval / DatasetKind / DownloadJob
   cache.rs              JSON 文件 KV 缓存（CacheError）
-  limits.rs             RLIMIT_NOFILE → 实际并发、错误明细上限
+  limits.rs             错误明细上限（并发上限在 dd-common::limits）
   endpoints.rs          生产/测试端点
   verify.rs             zip 中央目录校验
   pipeline_tests/       端到端测试：downloads / start_dates / cancel / prepare
@@ -52,7 +53,7 @@ crates/data-downloader-cli/src/  三个二进制的入口（包名 data-download
   binance.rs            下载器 clap 参数
   verify.rs             目录遍历 + 并发校验，返回 Summary
   telemetry.rs          tracing 初始化
-  bin/binance.rs        下载器入口：tracing、-c/--config/--verify
+  bin/binance.rs        下载器入口：tracing、-c/--config/--verify/--no-checksum
   bin/binance_verify.rs 校验器入口：参数、结果渲染、退出码
   bin/dukascopy.rs      Dukascopy 入口
 crates/data-downloader-cli/tests/

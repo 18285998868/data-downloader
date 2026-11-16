@@ -8,6 +8,7 @@
 //! - [`http`] — client construction and status classification,
 //! - [`transfer`] — two-phase atomic streaming to disk,
 //! - [`scan`] — an output-tree scan with scratch cleanup,
+//! - [`limits`] — concurrency capped by the process descriptor limit,
 //! - [`lock`] — a single-instance run lock,
 //! - [`signal`] — termination-signal handling,
 //! - [`config`] — TOML loading with the path attached,
@@ -19,6 +20,7 @@
 
 pub mod config;
 pub mod http;
+pub mod limits;
 pub mod lock;
 pub mod retry;
 pub mod scan;

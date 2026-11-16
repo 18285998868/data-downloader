@@ -65,6 +65,8 @@ main
 ## 模块三：并发模型
 
 - `concurrency` 是整个 run 的在途下载上限，不是每个 pair 一份。
+- 配置值只是请求：启动时按 `dd_common::limits` 的 `RLIMIT_NOFILE` 上限裁剪
+  （每个在途下载占 socket + 临时文件 2 个 fd），收紧时打 WARN。
 - `DownloadGate` 同时持有上限和许可池，`run_downloads` 不再单独接收 `concurrency` 与 `Semaphore`，两者不可能不一致。
 - 每个 pair 先单独下载第一个文件作为探针；传输失败则熔断整对，不再发请求。
 - 其余文件通过 `buffer_unordered(concurrency)` 流式执行，每个任务额外持有全局闸门许可。
@@ -83,7 +85,8 @@ main
 1. 代理：`dd_common::http::build_client`，workspace 启用 reqwest 的 `system-proxy` 与 `socks`。
 2. 重试：`dd_common::retry`，绝对墙钟预算 + `Retry-After` 钳制。
 3. 落盘：`dd_common::transfer::TempFile`，两阶段提交。
-4. 合并决策见 [ADR-0005](../adr/0005-monorepo.md)。
+4. 并发：`dd_common::limits`，按 `RLIMIT_NOFILE` 收紧。
+5. 合并决策见 [ADR-0005](../adr/0005-monorepo.md)。
 
 ```bash
 HTTPS_PROXY=socks5h://127.0.0.1:1080 \

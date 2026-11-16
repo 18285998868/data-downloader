@@ -1,5 +1,6 @@
 //! Bounded-concurrency fan-out over download tasks, plus aggregate statistics.
 
+mod checksum;
 mod stream;
 mod validate;
 
@@ -15,6 +16,15 @@ use tracing::Instrument;
 const PROGRESS_EVERY: usize = 100;
 /// Maximum number of individual failure details logged per batch.
 const MAX_LOGGED_FAILURES: usize = 20;
+
+/// Content checks applied to each downloaded archive.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DownloadChecks {
+    /// Open the finished file as a zip and require at least one entry.
+    pub(crate) zip: bool,
+    /// Fetch the `.CHECKSUM` sidecar and compare the body's SHA-256.
+    pub(crate) sha256: bool,
+}
 
 /// Aggregate statistics for a completed batch of downloads.
 #[derive(Debug, Clone, Copy, Default)]
@@ -119,13 +129,13 @@ pub(crate) async fn run_downloads(
     tasks: Vec<DownloadTask>,
     concurrency: usize,
     cancel: &crate::cancel::CancelToken,
-    verify: bool,
+    checks: DownloadChecks,
 ) -> Result<DownloadStats, DownloadFailure> {
     let cancel = cancel.clone();
     let download_fn = move |c: reqwest::Client, t: DownloadTask| {
         let cancel = cancel.clone();
         async move {
-            let result = stream::download_to_file(&c, &t, &cancel, verify).await;
+            let result = stream::download_to_file(&c, &t, &cancel, checks).await;
             // The URL is moved into the failure only when there is one: the
             // happy path stays allocation-free.
             match result {

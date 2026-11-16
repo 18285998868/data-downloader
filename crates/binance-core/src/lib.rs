@@ -12,7 +12,8 @@
 //! Module layout: `app` is the five-step pipeline — `config`, `prepare`,
 //! `start_dates`, `download` and `report`; supporting modules are `cache`,
 //! `cancel`, `dataset`, `endpoints`, `error`, `limits` and `verify`. Retry,
-//! HTTP, scanning, locking and signal handling come from `dd-common`. The
+//! HTTP, scanning, locking, process limits and signal handling come from
+//! `dd-common`. The
 //! `binance-data-verify` binary lives in the `data-downloader-cli` package
 //! and shares [`verify_zip`] with the download pipeline.
 //!

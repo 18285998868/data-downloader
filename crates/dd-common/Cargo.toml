@@ -16,6 +16,7 @@ chrono.workspace = true
 tracing.workspace = true
 ahash.workspace = true
 walkdir.workspace = true
+rlimit.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

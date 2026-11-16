@@ -7,7 +7,7 @@ URL 布局、落盘校验和错误类型；只有与数据源无关的基础设�
 
 | 二进制 | 作用 | 参数 |
 | --- | --- | --- |
-| `binance-data-downloader` | 下载 Binance 公共归档 zip | `-c/--config`、`--verify` |
+| `binance-data-downloader` | 下载 Binance 公共归档 zip | `-c/--config`、`--verify`、`--no-checksum` |
 | `binance-data-verify` | 校验已下载的 zip 目录 | `--dir`、`--jobs` |
 | `dukascopy-data-downloader` | 下载 Dukascopy `.bi5` | `-c/--config`、`--allow-missing` |
 

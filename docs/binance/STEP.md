@@ -3,8 +3,8 @@
 ## 模块一：启动与参数
 
 1. `crates/data-downloader-cli/src/bin/binance.rs` 初始化 tracing：`RUST_LOG` 缺省为 `info`。
-2. `data_downloader_cli::binance::Cli` 解析参数：`-c/--config` 必填，`--verify` 可选。
-3. 组装 `RunOptions`，调用 `binance_core::run_with_options`。
+2. `data_downloader_cli::binance::Cli` 解析参数：`-c/--config` 必填，`--verify`、`--no-checksum` 可选。
+3. 组装 `RunOptions`（sha256 校验默认开启，`--no-checksum` 关闭），调用 `binance_core::run_with_options`。
 4. `run_with_options` 创建 `CancelToken`、安装信号处理器（SIGINT + SIGTERM），再以 `Endpoints::live()` 进入 `run_pipeline`。
 5. `run_pipeline` 顺序执行五步：`config::load` → `prepare::run` → `start_dates::resolve` → `download::run` → `report::finish`。
 
@@ -80,11 +80,14 @@ jq . ../data/binance-smoke/binance/.cache/archive_start.json
    - 用本地文件哈希集过滤已存在的 zip。
 5. 单 pair 内通过 `buffer_unordered(concurrency)` 有界并发；并发值已在 prepare 阶段按文件描述符上限裁剪。
 6. 单文件（`download/fetch/stream.rs`）：
+   - 先取 `<url>.CHECKSUM` 并解析 sha256；sidecar 缺失按该文件 404 处理，格式错误永久失败；
    - 用 `dd_common::transfer::TempFile` 写入 `{dest}.{pid}.tmp`，失败或取消在 drop 时删除；
+   - 流式写入时同步计算 sha256，与 sidecar 不一致则重试，绝不落盘；
    - 在 120s 重试窗口内重试瞬时错误（`dd_common::retry`），并遵守 `Retry-After`；404 永久失败且不重试；
    - 校验 zip magic 与 `Content-Length`；`--verify` 额外打开 zip 中央目录；
    - `commit` 先 `sync_all`，再原子 `rename` 到目标路径，然后 fsync 父目录。
-7. 404 计入 `not_found`，不算失败；取消计入 `cancelled`，且不重置熔断计数。
+7. 404 计入 `not_found`，不算失败；但整批没有任何成功、且所有已完成请求都是 404 时判失败。
+8. 取消计入 `cancelled`，且不重置熔断计数。
 8. 连续 5 个 pair 失败触发熔断，提前结束批处理并提示重跑续传。
 
 ```bash
@@ -98,6 +101,7 @@ find ../data/binance-smoke -name '*.zip' | head
 3. 满足任一条件即判失败：
    - 有 symbol 起始日解析失败；
    - 有 pair 失败；
+   - 所有已完成的下载都是 404（整批下载量为 0；取消导致的未完成样本除外）；
    - 404 占比达到 `not_found_pct_threshold`（整批被取消且未完成时不应用该阈值）。
 4. 失败返回 `AppError::Data(FailureReport)`；起始日与 pair 两个来源各自最多保留 20 条明细。
 5. 退出码：

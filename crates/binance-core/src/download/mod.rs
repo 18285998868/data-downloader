@@ -17,7 +17,7 @@ use crate::start_dates::StartDateResolution;
 
 pub(crate) use self::error::DownloadError;
 use self::fetch::DownloadFailure;
-pub(crate) use self::fetch::DownloadStats;
+pub(crate) use self::fetch::{DownloadChecks, DownloadStats};
 
 /// Abort the batch after this many consecutive pair failures.
 ///
@@ -45,7 +45,7 @@ pub(crate) async fn run(
     prepared: &PreparedRun,
     cfg: &Config,
     resolution: &StartDateResolution,
-    verify: bool,
+    checks: DownloadChecks,
 ) -> PairBatchSummary {
     let mut summary = PairBatchSummary {
         totals: DownloadStats::default(),
@@ -76,7 +76,7 @@ pub(crate) async fn run(
                 prepared,
                 cfg,
             };
-            match pair::run_one(&prepared.client, symbol, *job, &ctx, verify).await {
+            match pair::run_one(&prepared.client, symbol, *job, &ctx, checks).await {
                 Ok(stats) => {
                     // A pair that was cancelled is not a success: it must not
                     // reset the consecutive-failure breaker.
