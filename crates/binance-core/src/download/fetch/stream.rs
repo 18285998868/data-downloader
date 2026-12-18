@@ -1172,7 +1172,7 @@ mod tests {
     const ZIP_NAME: &str = "BTCUSDT-1m-2024-01-01.zip";
 
     fn sidecar(body: &[u8], file: &str) -> String {
-        format!("{:x}  {file}\n", Sha256::digest(body))
+        format!("{}  {file}\n", checksum::format_hex(&Sha256::digest(body)))
     }
 
     async fn mount_sidecar(server: &MockServer, body: String) {

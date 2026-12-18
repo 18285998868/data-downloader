@@ -32,8 +32,8 @@ reqwest = { version = "0.13", default-features = false, features = [
 futures = { version = "0.3", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "1.1"
-walkdir = "2"
+toml = "1.2"
+walkdir = "3"
 chrono = { version = "0.4", features = ["serde"] }
 tracing = { version = "0.1", features = ["log"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
@@ -42,7 +42,7 @@ anyhow = "1"
 # Retry scheduling: backon supplies the exponential schedule and Tokio sleep
 # integration; `dd-common::retry` adds the absolute deadline and `Retry-After`
 # handling.
-backon = { version = "1.6", default-features = false, features = ["std", "tokio-sleep"] }
+backon = { version = "1.7", default-features = false, features = ["std", "tokio-sleep"] }
 # Hashes the relative paths of the local file set. The paths come from our own
 # URL construction, never from an untrusted party, so a non-cryptographic
 # hasher is appropriate. Fixed seeds keep the hash reproducible.
@@ -56,12 +56,12 @@ roxmltree = "0.21"
 zip = { version = "9", default-features = false }
 # Reads the process' `RLIMIT_NOFILE`, so the concurrency can be capped by what
 # the process may actually open.
-rlimit = "0.11"
+rlimit = "0.12"
 # Queries free space on the output filesystem before a multi-gigabyte archive
 # writes itself out; safe wrapper around `statvfs`, no `unsafe`.
 rustix = { version = "1.1", features = ["fs"] }
 # Verifies the `.CHECKSUM` sidecar Binance publishes next to every archive.
-sha2 = "0.10"
+sha2 = "0.11"
 tempfile = "3"
 wiremock = "0.6"
 

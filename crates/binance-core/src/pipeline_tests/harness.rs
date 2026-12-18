@@ -7,6 +7,7 @@ use wiremock::matchers::{method, path, path_regex, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::dataset::{DatasetKind, DownloadJob, Interval, Period};
+use crate::download::format_hex;
 use crate::endpoints::Endpoints;
 
 /// Minimal body accepted by the zip-magic check.
@@ -41,7 +42,7 @@ pub(super) async fn mock_exchange() -> (Endpoints, MockServer) {
 /// The `sha256sum`-style sidecar for an archive whose body is [`ZIP`].
 fn checksum_body(archive_path: &str) -> String {
     let name = archive_path.rsplit('/').next().unwrap_or("archive.zip");
-    format!("{:x}  {name}\n", Sha256::digest(ZIP))
+    format!("{}  {name}\n", format_hex(&Sha256::digest(ZIP)))
 }
 
 /// Answer `fapi` klines for `symbol` with `template`.

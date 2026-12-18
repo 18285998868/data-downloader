@@ -220,7 +220,7 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
-fn format_hex(bytes: &[u8]) -> String {
+pub(crate) fn format_hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::with_capacity(bytes.len() * 2);

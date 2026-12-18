@@ -4,6 +4,9 @@ mod checksum;
 mod stream;
 mod validate;
 
+#[cfg(test)]
+pub(crate) use self::checksum::format_hex;
+
 use std::future::Future;
 
 use super::DownloadError;

@@ -17,6 +17,8 @@ use crate::start_dates::StartDateResolution;
 
 pub(crate) use self::error::DownloadError;
 use self::fetch::DownloadFailure;
+#[cfg(test)]
+pub(crate) use self::fetch::format_hex;
 pub(crate) use self::fetch::{DownloadChecks, DownloadStats};
 
 /// Abort the batch after this many consecutive pair failures.
